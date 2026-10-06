@@ -79,7 +79,7 @@ export BFS,
 export Tree, FTree, eliminationtree, setrootindex!
 
 # Supernode Types
-export Nodal, Maximal, Fundamental
+export Nodal, Maximal, Fundamental, Relaxed
 
 # Supernode Trees
 export SupernodeTree, supernodetree, residuals

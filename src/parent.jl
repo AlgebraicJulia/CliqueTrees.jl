@@ -148,6 +148,64 @@ function lcrs_impl!(
     return
 end
 
+# Compute the `root`, `child`, and `brother` fields of a forest, with each child
+# list (and the root list) sorted by increasing `key`, ties broken by increasing
+# index. `head` is bucket-head scratch of length at least K, where keys lie in
+# 0:K-1. When all keys are equal the output matches `lcrs_impl!(brother, child,
+# tree)`. The complexity is O(h + K).
+function lcrs_impl!(
+        brother::AbstractVector{V},
+        child::AbstractVector{V},
+        head::AbstractVector{V},
+        tree::Parent{V},
+        key::AbstractVector{V},
+    ) where {V}
+    @assert length(tree) <= length(brother)
+    @assert length(tree) <= length(child)
+    @assert length(tree) <= length(key)
+    h = last(tree); k = convert(V, length(head))
+
+    @inbounds for w in oneto(k)
+        head[w] = zero(V)
+    end
+
+    @inbounds for i in tree
+        child[i] = zero(V)
+    end
+    #
+    # bucket the nodes by key; each bucket list is in decreasing index
+    #
+    @inbounds for i in tree
+        w = key[i] + one(V)
+        brother[i] = head[w]; head[w] = i
+    end
+
+    root = zero(V)
+    #
+    # drain the buckets from high key to low; within a bucket from high index to
+    # low. Pushing onto the list heads in this order leaves each child list (and
+    # the root list) in increasing key, ties in increasing index.
+    #
+    @inbounds for w in reverse(oneto(k))
+        i = head[w]
+
+        while ispositive(i)
+            next = brother[i]
+            j = parentindex(tree, i)
+
+            if isnothing(j)
+                brother[i] = root; root = i
+            else
+                brother[i] = child[j]; child[j] = i
+            end
+
+            i = next
+        end
+    end
+
+    return root
+end
+
 function reverse!_impl!(
         graph::BipartiteGraph{V, V},
         tree::Parent{V},
@@ -499,6 +557,51 @@ function postorder_impl!(
     return
 end
 
+# Keyed postorder: children are visited in increasing `key` order, so the child
+# with the largest key is numbered immediately before its parent. `head` is
+# bucket scratch for the keyed `lcrs_impl!`.
+function postorder_impl!(
+        brother::AbstractVector{V},
+        child::AbstractVector{V},
+        index::AbstractVector{V},
+        stack::AbstractVector{V},
+        head::AbstractVector{V},
+        tree::Parent{V},
+        key::AbstractVector{V},
+    ) where {V}
+    @assert length(tree) <= length(brother)
+    @assert length(tree) <= length(child)
+    @assert length(tree) <= length(index)
+    @assert length(tree) <= length(stack)
+    num = zero(V)
+
+    root = lcrs_impl!(brother, child, head, tree, key)
+
+    function brothers(i::V)
+        @inbounds hd = view(child, i)
+        return SinglyLinkedList(hd, brother)
+    end
+
+    roots = SinglyLinkedList(Fill(root), brother)
+
+    @inbounds for i in roots
+        num += one(V); stack[num] = i
+    end
+
+    @inbounds for i in tree
+        j = stack[num]; num -= one(V)
+
+        while !isempty(brothers(j))
+            num += one(V); stack[num] = j
+            j = popfirst!(brothers(j))
+        end
+
+        index[j] = i
+    end
+
+    return
+end
+
 """
     postorder!(tree::Parent)
 
@@ -545,6 +648,20 @@ function postorder!_impl!(
         root::V,
     ) where {V}
     postorder_impl!(brother, child, index, stack, tree, root)
+    invpermute!_impl!(stack, tree, index)
+    return
+end
+
+function postorder!_impl!(
+        brother::AbstractVector{V},
+        child::AbstractVector{V},
+        index::AbstractVector{V},
+        stack::AbstractVector{V},
+        head::AbstractVector{V},
+        tree::Parent{V},
+        key::AbstractVector{V},
+    ) where {V}
+    postorder_impl!(brother, child, index, stack, head, tree, key)
     invpermute!_impl!(stack, tree, index)
     return
 end

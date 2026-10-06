@@ -74,6 +74,13 @@ function supernodetree(weights::AbstractVector, graph, alg::PermutationOrAlgorit
 end
 
 function supernodetree(weights::AbstractVector, graph::AbstractGraph{V}, alg::PermutationOrAlgorithm, snd::SupernodeType) where {V}
+    order, sndtree, total = relaxedsupernodetree(weights, graph, alg, snd)
+    return order, sndtree
+end
+
+# Internal entry point returning the extra `total` (the number of explicit zeros
+# added by relaxation, zero for non-relaxed partitions) needed by the tests.
+function relaxedsupernodetree(weights::AbstractVector, graph::AbstractGraph{V}, alg::PermutationOrAlgorithm, snd::SupernodeType) where {V}
     E = etype(graph); n = nv(graph); m = half(de(graph))
     nn = n + one(V); nnn = nn + one(V)
 
@@ -96,12 +103,76 @@ function supernodetree(weights::AbstractVector, graph::AbstractGraph{V}, alg::Pe
 
     order, index = permutation(weights, graph, alg)
 
-    sndtree, upper, lower = supernodetree_impl!(target1, target2,
+    sndtree, upper, lower, sepptr = supernodetree_impl!(target1, target2,
         target3, pointer1, pointer2, pointer3, colcount,
         elmorder, elmindex, sndptr, sepptr, new, parent, elmtree, graph,
         order, index, snd)
 
-    return order, sndtree        
+    sndtree, total = relax(sndtree, sepptr, snd)
+    return order, sndtree, total
+end
+
+# Non-relaxed partitions pass through unchanged.
+function relax(sndtree::SupernodeTree, sepptr::AbstractVector, snd::SupernodeType)
+    return sndtree, 0
+end
+
+function relax(sndtree::SupernodeTree{V}, sepptr::AbstractVector, snd::Relaxed) where {V}
+    h = length(sndtree)
+    hi = FVector{V}(undef, h)
+    ncol = FVector{Int}(undef, h)
+    lead = FVector{Int}(undef, h)
+    nz = FVector{Int}(undef, h)
+
+    resptr = pointers(residuals(sndtree))
+    k, total = relax_impl!(hi, ncol, lead, nz, sndtree, resptr, sepptr, snd)
+    return relaxsupernodetree(sndtree, hi, k), total
+end
+
+# Compact the base supernode tree into one node per group. `hi[lo]` is the top
+# member of the group starting at `lo`; groups are the contiguous ranges
+# [lo, hi[lo]], read left to right.
+function relaxsupernodetree(sndtree::SupernodeTree{V}, hi::AbstractVector{V}, k::V) where {V}
+    res = residuals(sndtree)
+    resptr = pointers(res)
+    n = convert(V, nov(res))
+    h = convert(V, length(sndtree))
+
+    grp = FVector{V}(undef, h)
+    resptr2 = FVector{V}(undef, k + one(V))
+    prnt2 = FVector{V}(undef, k)
+    #
+    # assign every base supernode to its group, and record group residual starts
+    #
+    lo = one(V); g = zero(V)
+
+    while lo <= h
+        g += one(V); t = hi[lo]
+
+        for s in lo:t
+            grp[s] = g
+        end
+
+        resptr2[g] = resptr[lo]
+        lo = t + one(V)
+    end
+
+    resptr2[k + one(V)] = n + one(V)
+    #
+    # the parent of a group is the group containing the parent of its top member
+    #
+    lo = one(V); g = zero(V)
+
+    while lo <= h
+        g += one(V); t = hi[lo]
+        p = parentindex(sndtree, t)
+        prnt2[g] = isnothing(p) ? zero(V) : grp[p]
+        lo = t + one(V)
+    end
+
+    newtree = Tree(Parent(k, prnt2))
+    newres = BipartiteGraph(n, k, n, resptr2, oneto(n))
+    return SupernodeTree(newtree, newres)
 end
 
 function supernodetree_impl!(
@@ -142,7 +213,8 @@ function supernodetree_impl!(
         tree_impl!(pointer3, target3, elmtree),
         colcount, snd)
 
-    postorder!_impl!(target1, sndptr, elmindex, elmorder, tree)
+    sndpostorder!_impl!(target1, sndptr, elmindex, elmorder, pointer3, target3,
+        tree, elmtree, new, ancestor, colcount, snd)
 
     for i in tree
         elmorder[elmindex[i]] = i
@@ -176,7 +248,7 @@ function supernodetree_impl!(
     h = last(tree)
     residual = BipartiteGraph(n, h, n, sndptr, oneto(n))
     sndtree = SupernodeTree(tree_impl!(pointer3, target3, tree), residual)
-    return sndtree, upper, lower
+    return sndtree, upper, lower, sepptr
 end
 
 """

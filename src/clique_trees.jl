@@ -104,9 +104,16 @@ function cliquetree(weights::AbstractVector, graph, alg::PermutationOrAlgorithm,
 end
 
 function cliquetree(weights::AbstractVector, graph::AbstractGraph{V}, alg::PermutationOrAlgorithm, snd::SupernodeType = Maximal()) where {V}
+    order, clqtree, total = relaxedcliquetree(weights, graph, alg, snd)
+    return order, clqtree
+end
+
+# Internal entry point returning the extra `total` (the number of explicit zeros
+# added by relaxation, zero for non-relaxed partitions) needed by the tests.
+function relaxedcliquetree(weights::AbstractVector, graph::AbstractGraph{V}, alg::PermutationOrAlgorithm, snd::SupernodeType = Maximal()) where {V}
     E = etype(graph); n = nv(graph); m = half(de(graph))
     nn = n + one(V); nnn = nn + one(V)
-    
+
     target1 = FVector{V}(undef, max(m, nn))
     target2 = FVector{V}(undef, m)
     target3 = FVector{V}(undef, n)
@@ -126,7 +133,7 @@ function cliquetree(weights::AbstractVector, graph::AbstractGraph{V}, alg::Permu
 
     order, index = permutation(weights, graph, alg)
 
-    sndtree, upper, lower = supernodetree_impl!(target1, target2,
+    sndtree, upper, lower, sepptr = supernodetree_impl!(target1, target2,
         target3, pointer1, pointer2, pointer3, colcount,
         elmorder, elmindex, sndptr, sepptr, new, parent, elmtree, graph,
         order, index, snd)
@@ -140,7 +147,85 @@ function cliquetree(weights::AbstractVector, graph::AbstractGraph{V}, alg::Permu
     clqtree = cliquetree_impl!(elmindex,
         upper, lower, separator, sndtree)
 
-    return order, clqtree
+    clqtree, total = relax(clqtree, snd)
+    return order, clqtree, total
+end
+
+# Non-relaxed partitions pass through unchanged.
+function relax(clqtree::CliqueTree, snd::SupernodeType)
+    return clqtree, 0
+end
+
+function relax(clqtree::CliqueTree{V, E}, snd::Relaxed) where {V, E}
+    h = length(clqtree)
+    hi = FVector{V}(undef, h)
+    ncol = FVector{Int}(undef, h)
+    lead = FVector{Int}(undef, h)
+    nz = FVector{Int}(undef, h)
+
+    resptr = pointers(residuals(clqtree))
+    sepptr = pointers(separators(clqtree))
+    k, total = relax_impl!(hi, ncol, lead, nz, clqtree, resptr, sepptr, snd)
+    return relaxcliquetree(clqtree, hi, k), total
+end
+
+# Compact the base clique tree into one node per group, copying each group's
+# separator unchanged from the separator of its top member.
+function relaxcliquetree(clqtree::CliqueTree{V, E}, hi::AbstractVector{V}, k::V) where {V, E}
+    res = residuals(clqtree); resptr = pointers(res)
+    sep = separators(clqtree); sepptr = pointers(sep); septgt = targets(sep)
+    n = convert(V, nov(res))
+    h = convert(V, length(clqtree))
+
+    grp = FVector{V}(undef, h)
+    resptr2 = FVector{V}(undef, k + one(V))
+    prnt2 = FVector{V}(undef, k)
+    sepptr2 = FVector{E}(undef, k + one(V))
+    #
+    # walk 1: assign groups, residual starts, and separator lengths
+    #
+    lo = one(V); g = zero(V); p = one(E)
+
+    while lo <= h
+        g += one(V); t = hi[lo]
+
+        for s in lo:t
+            grp[s] = g
+        end
+
+        resptr2[g] = resptr[lo]
+        sepptr2[g] = p
+        p += sepptr[t + one(V)] - sepptr[t]
+        lo = t + one(V)
+    end
+
+    resptr2[k + one(V)] = n + one(V)
+    sepptr2[k + one(V)] = p
+    m2 = p - one(E)
+    septgt2 = FVector{V}(undef, m2)
+    #
+    # walk 2: group parents, and separator entries from each group's top member
+    #
+    lo = one(V); g = zero(V)
+
+    while lo <= h
+        g += one(V); t = hi[lo]
+
+        pr = parentindex(clqtree, t)
+        prnt2[g] = isnothing(pr) ? zero(V) : grp[pr]
+
+        q2 = sepptr2[g]
+
+        for q in sepptr[t]:(sepptr[t + one(V)] - one(E))
+            septgt2[q2] = septgt[q]; q2 += one(E)
+        end
+
+        lo = t + one(V)
+    end
+
+    newsnd = SupernodeTree(Tree(Parent(k, prnt2)), BipartiteGraph(n, k, n, resptr2, oneto(n)))
+    newsep = BipartiteGraph(n, k, m2, sepptr2, septgt2)
+    return CliqueTree(newsnd, newsep)
 end
 
 function cliquetree_impl!(
