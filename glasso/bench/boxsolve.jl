@@ -1,0 +1,431 @@
+# Graphical lasso as a box-constrained dual on a chordal pattern.
+#
+#     maximize   logdet W
+#     subject to |Wᵢⱼ - Sᵢⱼ| ≤ λ   for (i, j) in the embedding G̃,  Wᵢᵢ = Sᵢᵢ + λ
+#
+# with W the max-det completion of its entries on G̃. This is graphical lasso
+# restricted to support G̃. Instead of pinning every entry of G to a guessed
+# endpoint (MDMC + sign correction), every off-diagonal entry of G̃ moves in
+# its interval; an entry ends at the upper bound (X > 0), the lower bound
+# (X < 0), or strictly inside (X = 0). Solved by projected Newton-CG
+# (Bertsekas) with CliqueTrees' kernels: the objective, gradient X and Hessian
+# products are those of `complete!`, with every off-diagonal entry free.
+# Violations outside G̃ are found by the certificate; G̃ is then extended and
+# the solve continues.
+#
+# Prototype: mirrors complete_generic.jl using CliqueTrees internals.
+
+using Krylov
+const MF = CliqueTrees.Multifrontal
+
+mutable struct BoxProblem{F, L, H}
+    F::F                        # factorization object; L = triangular(F)
+    L::L
+    B::L
+    C::L
+    Mptr::Vector{Int}
+    Mval::Vector{Float64}
+    Fval::Vector{Float64}
+    Wval::Vector{Float64}
+    fill::Vector{Int}
+    H::H
+    I::Vector{Int}              # variable k ↔ original pair (I[k], J[k]), I > J
+    J::Vector{Int}
+    lo::Vector{Float64}         # bounds in "dual units" (2 × entry value)
+    hi::Vector{Float64}
+    n::Int
+end
+
+# all off-diagonal entries of the embedding of F0 become boxed variables.
+# Sᵢⱼ on the embedding is computed front by front (one GEMM per supernode:
+# the front's rows against its residual columns), in the order in which
+# complete_gen_fill! numbers the variables: for each front, for each residual
+# column j, the residual rows below j, then the separator rows.
+function box_setup(F0, d::Vector{Float64}, Yt::Matrix{Float64}, λ::Real)
+    F = copy(F0); L = triangular(F); n = size(F, 1); N = size(Yt, 1)   # Yt: N × n
+    Cd = MF.sympermute(sparse(1:n, 1:n, d, n, n), F.invp, 'L', 'L')
+    copyto!(L, Cd)
+
+    m = MF.half(MF.ndz(L.S) + MF.ncl(L.S)) + MF.nlz(L.S) - nnz(Cd)
+    diag = CliqueTrees.FVector{Int}(undef, n)
+    fill = CliqueTrees.FVector{Int}(undef, m)
+    frow = CliqueTrees.FVector{Int}(undef, m)
+    fcol = CliqueTrees.FVector{Int}(undef, m)
+    MF.complete_gen_diag_ind!(diag, L.S)
+    MF.complete_gen_fill!(fill, frow, fcol, diag, L.S, Cd, L.uplo)
+
+    B = similar(L); C = similar(L)
+    Mptr = CliqueTrees.FVector{Int}(undef, L.S.nMptr)
+    Mval = CliqueTrees.FVector{Float64}(undef, L.S.nMval)
+    Fval = CliqueTrees.FVector{Float64}(undef, L.S.nFval * L.S.nFval)
+    Wval = CliqueTrees.FVector{Float64}(undef, L.S.nFval * L.S.nFval)
+    prec = CliqueTrees.FVector{Float64}(undef, m)
+    H = MF.CMPLHessian(L, B, C, Mptr, Mval, Fval, fill, frow, fcol, prec)
+
+    perm = F.perm; S = L.S
+    I = zeros(Int, m); J = zeros(Int, m); lo = zeros(m); hi = zeros(m)
+    scale = 1 / (N - 1); k = 0
+    G = zeros(N, 0); Sf = zeros(0, 0); rows = Int[]
+
+    for f in vertices(S.res)
+        empty!(rows)
+
+        for v in neighbors(S.res, f)
+            push!(rows, perm[v])
+        end
+
+        r = length(rows)
+
+        for v in neighbors(S.sep, f)
+            push!(rows, perm[v])
+        end
+
+        q = length(rows)
+        q > size(G, 2) && (G = zeros(N, q))
+        size(Sf, 1) < q || size(Sf, 2) < r ? (Sf = zeros(max(q, size(Sf, 1)), max(r, size(Sf, 2)))) : nothing
+
+        # gather the front's columns contiguously, then one BLAS GEMM
+        Gf = view(G, :, 1:q)
+
+        for (a, v) in enumerate(rows)
+            copyto!(view(Gf, :, a), view(Yt, :, v))
+        end
+
+        Sv = view(Sf, 1:q, 1:r)
+        mul!(Sv, Gf', view(Gf, :, 1:r), scale, false)      # front block of S
+
+        for c in 1:r, a in (c + 1):q
+            k += 1
+            i, j = rows[a], rows[c]
+            i < j && ((i, j) = (j, i))
+            I[k] = i; J[k] = j
+            sv = Sv[a, c]
+            lo[k] = 2 * (sv - λ); hi[k] = 2 * (sv + λ)
+        end
+    end
+
+    k == m || error("box_setup: variable count mismatch ($k vs $m)")
+
+    return BoxProblem(F, L, B, C, collect(Mptr), collect(Mval), collect(Fval), collect(Wval),
+        collect(fill), H, I, J, lo, hi, n)
+end
+
+# f(y) = logdet X at the point y (entries of W on G̃); B ← chol of X
+function box_eval!(P::BoxProblem, y)
+    for k in eachindex(y)
+        MF.setflatindex!(P.L, y[k] / 2, P.fill[k])
+    end
+
+    copyto!(P.B, P.L)
+    info = MF.complete_impl!(P.Mptr, P.Mval, P.Fval, P.B)
+    MF.ispositive(info) && return false, Inf
+    return true, 2 * logdet(P.B)
+end
+
+# g = 2 X on the variables (f decreases along +g); preconditioner
+function box_grad!(g, P::BoxProblem)
+    copyto!(P.C, P.B)
+    MF.unchol_impl!(P.Mptr, P.Mval, P.Fval, P.Wval, P.C, ones(P.n))
+    MF.complete_gen_prec!(P.H)
+
+    for k in eachindex(g)
+        g[k] = 2 * MF.getflatindex(P.C, P.fill[k])
+    end
+
+    return g
+end
+
+# Hessian restricted to the free variables (identity on the fixed ones)
+struct MaskedHessian{H}
+    H::H
+    free::BitVector
+    tmp::Vector{Float64}
+end
+
+Base.size(M::MaskedHessian) = (length(M.free), length(M.free))
+Base.eltype(::MaskedHessian) = Float64
+
+function LinearAlgebra.mul!(c::AbstractVector{Float64}, M::MaskedHessian, b::AbstractVector{Float64})
+    M.tmp .= b .* M.free
+    mul!(c, M.H, M.tmp)
+
+    for k in eachindex(c)
+        M.free[k] || (c[k] = b[k])
+    end
+
+    return c
+end
+
+# Preconditioner from the inverse of the full-pattern Hessian: the CG
+# operator is the dual Hessian restricted to the free entries; if every entry
+# of the pattern were free, its exact inverse would be the opposite fisher
+# map (inv = false), one multifrontal pass. Restricting that inverse to the
+# free set is exact up to the fixed entries (the diagonal and the active
+# bounds). Identity on the fixed entries, matching MaskedHessian.
+struct InverseFisherPrec{P, S}
+    P::P
+    free::BitVector
+    S::S                        # scratch triangular matrix
+end
+
+Base.size(M::InverseFisherPrec) = (length(M.free), length(M.free))
+Base.eltype(::InverseFisherPrec) = Float64
+
+function LinearAlgebra.mul!(z::AbstractVector{Float64}, M::InverseFisherPrec, r::AbstractVector{Float64})
+    P = M.P; S = M.S
+    fill!(S, 0)
+
+    for k in eachindex(r)
+        M.free[k] && MF.setflatindex!(S, r[k] / 2, P.fill[k])
+    end
+
+    MF.fisher_impl!(P.Mptr, P.Mval, P.Fval, P.B, P.L, S, Val(false))
+
+    for k in eachindex(z)
+        z[k] = M.free[k] ? 2 * MF.getflatindex(S, P.fill[k]) : r[k]
+    end
+
+    return z
+end
+
+# ===== CG in the factor's flat storage =====
+#
+# CG vectors live in the flat storage [Dval; Lval] of the triangular matrix,
+# masked to the free variables, so each CG iteration is a vectorized copy in
+# and out instead of an indexed scatter and gather. Entries outside the mask
+# (diagonal, upper parts of diagonal blocks, fixed variables) see the
+# identity, and their right-hand side is zero.
+
+struct FlatHessian{P, T}
+    P::P
+    mask::Vector{Float64}
+    S::T                        # scratch triangular matrix
+    inv::Bool                   # false: Hessian product; true: inverse-fisher preconditioner
+end
+
+Base.size(M::FlatHessian) = (length(M.mask), length(M.mask))
+Base.eltype(::FlatHessian) = Float64
+
+function LinearAlgebra.mul!(c::AbstractVector{Float64}, M::FlatHessian, b::AbstractVector{Float64})
+    P = M.P; S = M.S; mask = M.mask; nd = length(S.Dval)
+    @views @. S.Dval = b[1:nd] * mask[1:nd] / 2
+    @views @. S.Lval = b[(nd + 1):end] * mask[(nd + 1):end] / 2
+    MF.fisher_impl!(P.Mptr, P.Mval, P.Fval, P.B, P.L, S, Val(!M.inv))
+    @views @. c[1:nd] = 2 * S.Dval * mask[1:nd] + (1 - mask[1:nd]) * b[1:nd]
+    @views @. c[(nd + 1):end] = 2 * S.Lval * mask[(nd + 1):end] + (1 - mask[(nd + 1):end]) * b[(nd + 1):end]
+    return c
+end
+
+# projected gradient (KKT residual) in dual units: interior |g|, at a bound
+# only the component pointing into the box
+function projgrad(y, g, lo, hi; tiny = 0.0)
+    r = 0.0
+
+    for k in eachindex(y)
+        gk = g[k]
+        atlo = y[k] <= lo[k] + tiny; athi = y[k] >= hi[k] - tiny
+        rk = atlo ? max(gk, 0.0) : athi ? max(-gk, 0.0) : abs(gk)
+        r = max(r, rk)
+    end
+
+    return r
+end
+
+# projected Newton-CG from a feasible y
+function box_solve!(P::BoxProblem, y; tol = 1e-12, gtol = 1e-12, maxiter = 200, cgmaxiter = 200,
+        alpha = 0.01, beta = 0.5, epsfix = 1e-3, history = nothing, precond = :inverse)
+    m = length(y)
+    ok, f = box_eval!(P, y)
+
+    # an infeasible start falls back to the center of the box, Wᵢⱼ = Sᵢⱼ:
+    # the projection of S + λI, which is positive definite, so its
+    # restriction to G̃ always has a positive definite completion
+    if !ok
+        @. y = (P.lo + P.hi) / 2
+        ok, f = box_eval!(P, y)
+        ok || return false, y
+    end
+    g = zeros(m); d = zeros(m); yt = zeros(m)
+    free = trues(m); prec = zeros(m)
+    ws = Krylov.CgWorkspace(m, m, Vector{Float64})
+    nflat = length(P.L.Dval) + length(P.L.Lval)
+    mask = zeros(nflat); rflat = zeros(nflat); pflat = ones(nflat)
+    Hf = FlatHessian(P, mask, similar(P.L), false)
+    Pf = FlatHessian(P, mask, similar(P.L), true)
+    wsf = Krylov.CgWorkspace(nflat, nflat, Vector{Float64})
+
+    for it in 1:maxiter
+        box_grad!(g, P)
+        pg = projgrad(y, g, P.lo, P.hi)
+
+        # ε-active set (Bertsekas): at a bound, with the step pointing out
+        ε = min(epsfix, norm(clamp.(y .+ g, P.lo, P.hi) .- y, Inf))
+
+        for k in 1:m
+            atlo = y[k] - P.lo[k] <= ε && g[k] < 0
+            athi = P.hi[k] - y[k] <= ε && g[k] > 0
+            free[k] = !(atlo || athi)
+            prec[k] = free[k] ? P.H.prec[k] : 1.0
+        end
+
+        # Newton step on the free variables (CG in flat storage), scaled
+        # gradient on the fixed
+        rhs = g .* free
+        rtol = min(0.5, sqrt(norm(rhs)))
+        fill!(mask, 0); fill!(rflat, 0); fill!(pflat, 1)
+
+        for k in 1:m
+            if free[k]
+                q = P.fill[k]
+                mask[q] = 1; rflat[q] = g[k]; pflat[q] = P.H.prec[k]
+            end
+        end
+
+        if precond === :inverse
+            Krylov.cg!(wsf, Hf, rflat; M = Pf, ldiv = false, atol = 0.0, rtol, itmax = cgmaxiter)
+        else
+            Krylov.cg!(wsf, Hf, rflat; M = Diagonal(pflat), ldiv = true, atol = 0.0, rtol, itmax = cgmaxiter)
+        end
+
+        sol = Krylov.solution(wsf)
+
+        for k in 1:m
+            d[k] = free[k] ? sol[P.fill[k]] : g[k] / P.H.prec[k]
+        end
+
+        drop = dot(rhs, d .* free)
+        isnothing(history) || push!(history, (pg, drop, Krylov.iteration_count(wsf), count(free)))
+        drop < tol && pg < gtol && return true, y
+
+        # projected Armijo search along y + t d
+        t = 1.0; accepted = false
+
+        while t > 1e-14
+            @. yt = clamp(y + t * d, P.lo, P.hi)
+            pred = 0.0
+
+            for k in 1:m
+                pred += free[k] ? t * g[k] * d[k] : g[k] * (yt[k] - y[k])
+            end
+
+            okt, ft = box_eval!(P, yt)
+
+            if okt && (ft <= f - alpha * pred || (drop < 1e-6 && ft <= f + 1e-12 * abs(f)))
+                y .= yt; f = ft; accepted = true
+                break
+            end
+
+            t *= beta
+        end
+
+        if !accepted
+            box_eval!(P, y)     # restore B at y
+            return true, y
+        end
+    end
+
+    return true, y
+end
+
+# graphical lasso by the boxed dual + certificate
+function glasso_box(Y::Matrix{Float64}, λ::Real; δ = 0.25, maxext = 20, verbose = true, relax = true,
+        tol = 1e-12, gtol = nothing, certify = false, precond = :inverse)
+    n, N = size(Y)
+    t0 = time()
+    t_center = @elapsed center!(Y)
+    # the band (1 - δ)λ < |S| is only needed by the certificate
+    t_cov = @elapsed Sb = band_covariance(Y, certify ? (1 - δ) * λ : λ)
+    Yt = copy(Y')                                          # N × n, for S on the embedding
+    d = [Sb[i, i] + λ for i in 1:n]
+    gt = isnothing(gtol) ? 2e-10 * λ / maximum(d)^2 : gtol
+
+    # initial pattern: the thresholded set
+    I0 = Int[]; J0 = Int[]
+
+    for j in 1:n, p in nzrange(Sb, j)
+        i = rowvals(Sb)[p]
+        i > j && abs(nonzeros(Sb)[p]) > λ && (push!(I0, i); push!(J0, j))
+    end
+
+    pattern = sparse([I0; 1:n], [J0; 1:n], 1.0, n, n)
+    F0 = nothing; P = nothing; y = Float64[]
+    t_symb = 0.0; t_solve = 0.0; t_cert = 0.0; t_setup = 0.0
+    log = Dict{String, Any}[]; kkt = NaN; Xhat = nothing
+
+    for ext in 1:maxext
+        perm = isnothing(F0) ? nothing : collect(F0.perm)
+        t_symb += @elapsed F0 = if isnothing(perm)
+            relax ? relaxed_symbolic(Symmetric(pattern, :L)) : ChordalCholesky{:L}(Symmetric(pattern, :L))
+        else
+            relax ? relaxed_symbolic(Symmetric(pattern, :L); alg = perm) : ChordalCholesky{:L}(Symmetric(pattern, :L); alg = perm)
+        end
+
+        Pold = P; yold = y
+        t_setup += @elapsed P = box_setup(F0, d, Yt, λ)
+        m = length(P.lo)
+
+        # start: previous values where available (clamped), else the
+        # thresholded value (the bound nearest zero) or 0
+        y = zeros(m)
+        old = isnothing(Pold) ? Dict{Tuple{Int, Int}, Float64}() :
+            Dict((Pold.I[k], Pold.J[k]) => yold[k] for k in eachindex(yold))
+
+        for k in 1:m
+            v = get(old, (P.I[k], P.J[k]), nothing)
+
+            if isnothing(v)
+                s = (P.lo[k] + P.hi[k]) / 4               # Sᵢⱼ
+                v = abs(s) > λ ? 2 * (s - copysign(λ, s)) : 0.0
+            end
+
+            y[k] = clamp(v, P.lo[k], P.hi[k])
+        end
+
+        hist = Tuple{Float64, Float64, Int, Int}[]
+        t = @elapsed ok, y = box_solve!(P, y; tol, gtol = gt, history = hist, precond)
+        t_solve += t
+        ok || error("boxed solve: infeasible start")
+
+        # final factor of X on G̃; estimate = X on the entries at a bound
+        for k in eachindex(y)
+            MF.setflatindex!(P.L, y[k] / 2, P.fill[k])
+        end
+
+        MF.complete_impl!(P.Mptr, P.Mval, P.Fval, P.L)
+        σ = Dict{Tuple{Int, Int}, Int8}()
+
+        for k in eachindex(y)
+            y[k] <= P.lo[k] && (σ[(P.I[k], P.J[k])] = Int8(-1))
+            y[k] >= P.hi[k] && (σ[(P.I[k], P.J[k])] = Int8(1))
+        end
+
+        Xhat = estimate(P.F, σ)
+
+        if !certify
+            push!(log, Dict{String, Any}("vars" => m, "atbound" => length(σ), "newton" => length(hist),
+                "cg" => sum(h -> h[3], hist; init = 0), "time_solve" => t))
+            break
+        end
+
+        t_cert += @elapsed begin
+            Fx = cholesky!(ChordalCholesky{:L}(Symmetric(Xhat)))
+            kkt, missed, _ = certify_band(Fx, Xhat, Sb, Yt, λ, δ)
+        end
+
+        push!(log, Dict{String, Any}("vars" => m, "atbound" => length(σ), "newton" => length(hist),
+            "cg" => sum(h -> h[3], hist; init = 0), "time_solve" => t, "kkt" => kkt, "missed" => length(missed)))
+        verbose && println(log[end])
+
+        isempty(missed) && break
+
+        # extend the pattern by the violations and continue warm
+        Ip, Jp, _ = findnz(pattern)
+        pattern = sparse([Ip; [v[1] for v in missed]], [Jp; [v[2] for v in missed]], 1.0, n, n)
+    end
+
+    stats = Dict{String, Any}("time_center" => t_center, "time_cov" => t_cov, "time_symbolic" => t_symb,
+        "time_setup" => t_setup, "time_numeric" => t_solve, "time_certify" => t_cert,
+        "kkt_certified" => kkt, "extensions" => length(log), "time_total" => time() - t0, "round_log" => log)
+
+    return Xhat, stats
+end
