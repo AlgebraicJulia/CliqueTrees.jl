@@ -45,9 +45,11 @@ function complete!(
         tol::Real = 1e-7,
         maxiter::Integer = 50,
         cgmaxiter::Integer = 100,
+        init::Union{Nothing, AbstractCholesky} = nothing,
     )
     C = sympermute(parent(A), F.invp, A.uplo, char(F.uplo))
-    F.info[] = complete!(triangular(F), C; alpha, beta, tol, maxiter, cgmaxiter)
+    W = isnothing(init) ? nothing : triangular(init)
+    F.info[] = complete!(triangular(F), C; alpha, beta, tol, maxiter, cgmaxiter, init = W)
     return F
 end
 
@@ -59,6 +61,7 @@ function complete!(
         tol::Real = 1e-7,
         maxiter::Integer = 50,
         cgmaxiter::Integer = 100,
+        init::Union{Nothing, ChordalTriangular} = nothing,
     ) where {UPLO, T, I}
     copyto!(L, A)
 
@@ -84,6 +87,19 @@ function complete!(
     prec = FVector{T}(undef, length(fill))
     workspace = cgworkspace(T, length(fill))
     H = CMPLHessian(L, B, C, Mptr, Mval, Fval, fill, frow, fcol, prec)
+    #
+    # warm start: read the fill entries of y from the projected
+    # inverse `init` of a previous solution on the same chordal pattern
+    #
+    if isnothing(init)
+        fill!(dual, zero(T))
+    else
+        init.S === L.S || throw(ArgumentError("init must share the symbolic factorization of F"))
+
+        for i in eachindex(fill)
+            dual[i] = 2 * getflatindex(init, fill[i])
+        end
+    end
 
     complete_gen_impl!(workspace, L, B, C, H, Mptr, Mval, Fval, Wval, fill, dual, grad,
         convert(Int, cgmaxiter), convert(Int, maxiter), convert(T, alpha), convert(T, beta), convert(T, tol))
@@ -147,12 +163,8 @@ function complete_gen_impl!(
     d = Ones{T}(size(A, 1))
 
     iter = 0; drop = typemax(T)
-    #
-    #     y ← 0
-    #
-    fill!(dual, zero(T))
 
-    while iter <= maxiter && drop >= tol
+    while iter < maxiter && drop >= tol
         iter += 1
         #
         #     A ← C + E(y)
@@ -166,6 +178,12 @@ function complete_gen_impl!(
         copyto!(B, A)
 
         info = complete_impl!(Mptr, Mval, Fval, B)
+        #
+        # an infeasible warm start falls back to y ← 0
+        #
+        if ispositive(info) && isone(iter) && !iszero(dual)
+            fill!(dual, zero(T)); iter = 0; continue
+        end
 
         ispositive(info) && throw(PosDefException(info))
         #
@@ -203,26 +221,12 @@ function complete_gen_impl!(
         cost = 2 * logdet(B)
         step = one(T)
         #
-        #     A ← C + E(y + d)
-        #
-        for i in eachindex(fill)
-            setflatindex!(A, (desc[i] + dual[i]) / 2, fill[i])
-        end
-        #
-        #     B ← chol(-∇ψ(X))
-        #
-        copyto!(B, A)
-
-        info = complete_impl!(Mptr, Mval, Fval, B)
-
-        ispositive(info) && throw(PosDefException(info))
-        #
-        # Armijo backtracking: find t such that
+        # Armijo backtracking: find t such that C + E(y + t d) has a
+        # positive definite completion and
         #
         #     f(y + t d) ≤ f(y) - α t δ
         #
-        while 2 * logdet(B) > cost - alpha * step * drop
-            step *= beta
+        while step > eps(T)
             #
             #     A ← C + E(y + t d)
             #
@@ -236,8 +240,17 @@ function complete_gen_impl!(
 
             info = complete_impl!(Mptr, Mval, Fval, B)
 
-            ispositive(info) && throw(PosDefException(info))
+            if !ispositive(info) && 2 * logdet(B) <= cost - alpha * step * drop
+                break
+            end
+
+            step *= beta
         end
+        #
+        # no acceptable step: the direction is not a descent direction
+        # to working precision, so stop at y
+        #
+        step > eps(T) || break
         #
         #     y ← y + t d
         #
