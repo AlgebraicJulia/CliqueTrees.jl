@@ -167,10 +167,11 @@ function complete_gen_impl!(
 
     iter = 0; drop = typemax(T); gmax = typemax(T)
     #
-    # stop when the Newton decrement is below `tol` and the gradient, which
-    # holds the fill entries of X, is below `gtol` in the max norm
+    # stop when the Newton decrement is below `tol` and (if gtol > 0) the
+    # gradient, which holds the fill entries of X, is below `gtol` in the
+    # max norm
     #
-    while iter < maxiter && (drop >= tol || gmax >= gtol)
+    while iter < maxiter && (drop >= tol || (ispositive(gtol) && gmax >= gtol))
         iter += 1
         #
         #     A ← C + E(y)
@@ -209,11 +210,11 @@ function complete_gen_impl!(
 
         gmax = norm(grad, Inf) / 2
 
-        if norm(grad) > one(T)
-            rtol = convert(T, 1e-3)
-        else
-            rtol = convert(T, 1e-8)
-        end
+        #
+        # inexact Newton: solve to relative accuracy η = min(1/2, √‖g‖),
+        # which keeps superlinear convergence (Eisenstat–Walker)
+        #
+        rtol = min(convert(T, 0.5), sqrt(norm(grad)))
         #
         # solve for descent direction d:
         #
