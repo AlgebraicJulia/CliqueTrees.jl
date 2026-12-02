@@ -45,11 +45,12 @@ function complete!(
         tol::Real = 1e-7,
         maxiter::Integer = 50,
         cgmaxiter::Integer = 100,
+        gtol::Real = 0,
         init::Union{Nothing, AbstractCholesky} = nothing,
     )
     C = sympermute(parent(A), F.invp, A.uplo, char(F.uplo))
     W = isnothing(init) ? nothing : triangular(init)
-    F.info[] = complete!(triangular(F), C; alpha, beta, tol, maxiter, cgmaxiter, init = W)
+    F.info[] = complete!(triangular(F), C; alpha, beta, tol, maxiter, cgmaxiter, gtol, init = W)
     return F
 end
 
@@ -61,6 +62,7 @@ function complete!(
         tol::Real = 1e-7,
         maxiter::Integer = 50,
         cgmaxiter::Integer = 100,
+        gtol::Real = 0,
         init::Union{Nothing, ChordalTriangular} = nothing,
     ) where {UPLO, T, I}
     copyto!(L, A)
@@ -102,7 +104,7 @@ function complete!(
     end
 
     complete_gen_impl!(workspace, L, B, C, H, Mptr, Mval, Fval, Wval, fill, dual, grad,
-        convert(Int, cgmaxiter), convert(Int, maxiter), convert(T, alpha), convert(T, beta), convert(T, tol))
+        convert(Int, cgmaxiter), convert(Int, maxiter), convert(T, alpha), convert(T, beta), convert(T, tol), convert(T, gtol))
 
     return zero(I)
 end
@@ -158,13 +160,17 @@ function complete_gen_impl!(
         alpha::T,
         beta::T,
         tol::T,
+        gtol::T,
     ) where {UPLO, T, I}
 
     d = Ones{T}(size(A, 1))
 
-    iter = 0; drop = typemax(T)
-
-    while iter < maxiter && drop >= tol
+    iter = 0; drop = typemax(T); gmax = typemax(T)
+    #
+    # stop when the Newton decrement is below `tol` and the gradient, which
+    # holds the fill entries of X, is below `gtol` in the max norm
+    #
+    while iter < maxiter && (drop >= tol || gmax >= gtol)
         iter += 1
         #
         #     A ← C + E(y)
@@ -201,6 +207,8 @@ function complete_gen_impl!(
             grad[i] = 2 * getflatindex(C, fill[i])
         end
 
+        gmax = norm(grad, Inf) / 2
+
         if norm(grad) > one(T)
             rtol = convert(T, 1e-3)
         else
@@ -226,6 +234,10 @@ function complete_gen_impl!(
         #
         #     f(y + t d) ≤ f(y) - α t δ
         #
+        # Near the solution the decrease is below the rounding error of f, so
+        # the test cannot be verified; f is self-concordant, so a full step is
+        # safe once δ is small, and is taken whenever it stays feasible.
+        #
         while step > eps(T)
             #
             #     A ← C + E(y + t d)
@@ -240,7 +252,7 @@ function complete_gen_impl!(
 
             info = complete_impl!(Mptr, Mval, Fval, B)
 
-            if !ispositive(info) && 2 * logdet(B) <= cost - alpha * step * drop
+            if !ispositive(info) && (drop < convert(T, 1e-6) || 2 * logdet(B) <= cost - alpha * step * drop)
                 break
             end
 

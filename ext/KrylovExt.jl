@@ -22,7 +22,7 @@ function CliqueTrees.Multifrontal.cg!(
         itmax::Int,
     ) where {T}
     M = Diagonal(prec)
-    Krylov.cg!(workspace, H, b; M, rtol, itmax, ldiv=true)
+    Krylov.cg!(workspace, H, b; M, atol=zero(T), rtol, itmax, ldiv=true)
     return workspace
 end
 
