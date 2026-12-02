@@ -9,6 +9,10 @@ function CliqueTrees.Multifrontal.cgworkspace(::Type{T}, n::Integer) where {T}
     return Krylov.CgWorkspace(n, n, CliqueTrees.FVector{T})
 end
 
+function CliqueTrees.Multifrontal.cgiters(workspace::Krylov.CgWorkspace)
+    return workspace.stats.niter
+end
+
 function CliqueTrees.Multifrontal.cgsolution(workspace::Krylov.CgWorkspace)
     return workspace.x
 end

@@ -47,10 +47,11 @@ function complete!(
         cgmaxiter::Integer = 100,
         gtol::Real = 0,
         init::Union{Nothing, AbstractCholesky} = nothing,
+        history::Union{Nothing, AbstractVector} = nothing,
     )
     C = sympermute(parent(A), F.invp, A.uplo, char(F.uplo))
     W = isnothing(init) ? nothing : triangular(init)
-    F.info[] = complete!(triangular(F), C; alpha, beta, tol, maxiter, cgmaxiter, gtol, init = W)
+    F.info[] = complete!(triangular(F), C; alpha, beta, tol, maxiter, cgmaxiter, gtol, init = W, history)
     return F
 end
 
@@ -64,6 +65,7 @@ function complete!(
         cgmaxiter::Integer = 100,
         gtol::Real = 0,
         init::Union{Nothing, ChordalTriangular} = nothing,
+        history::Union{Nothing, AbstractVector} = nothing,
     ) where {UPLO, T, I}
     copyto!(L, A)
 
@@ -104,7 +106,7 @@ function complete!(
     end
 
     complete_gen_impl!(workspace, L, B, C, H, Mptr, Mval, Fval, Wval, fill, dual, grad,
-        convert(Int, cgmaxiter), convert(Int, maxiter), convert(T, alpha), convert(T, beta), convert(T, tol), convert(T, gtol))
+        convert(Int, cgmaxiter), convert(Int, maxiter), convert(T, alpha), convert(T, beta), convert(T, tol), convert(T, gtol), history)
 
     return zero(I)
 end
@@ -161,6 +163,7 @@ function complete_gen_impl!(
         beta::T,
         tol::T,
         gtol::T,
+        history = nothing,
     ) where {UPLO, T, I}
 
     d = Ones{T}(size(A, 1))
@@ -263,6 +266,11 @@ function complete_gen_impl!(
         # no acceptable step: the direction is not a descent direction
         # to working precision, so stop at y
         #
+        #
+        # optional record: (gradient max norm, Newton decrement, CG iterations, step)
+        #
+        isnothing(history) || push!(history, (gmax, drop, cgiters(workspace), step))
+
         step > eps(T) || break
         #
         #     y ← y + t d
