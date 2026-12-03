@@ -211,11 +211,14 @@ end
 
 FlatHessian(P, mask, S, inv::Bool, f32 = nothing) = FlatHessian(P, mask, S, inv, isnothing(f32) ? parfisher(P) : nothing, f32)
 
-# GLASSO_PARFISHER=0 selects the serial MF.fisher_impl! (the same result up to BLAS rounding)
-parallel_fisher() = Threads.nthreads() > 1 && get(ENV, "GLASSO_PARFISHER", "1") != "0"
+# GLASSO_PARFISHER=1 selects the tree-parallel passes (parfisher.jl). Off by default: never faster
+# end to end (hcircuit / juba40k / bayer01, 16 threads), the work is in mid-size fronts that need BLAS
+# threads, and Julia threads between BLAS calls slow BLAS down
+parallel_fisher() = Threads.nthreads() > 1 && get(ENV, "GLASSO_PARFISHER", "0") == "1"
 parfisher(P) = parallel_fisher() ? ParFisher{Float64}(P.L) : nothing
-# GLASSO_FISHER_MATH=fp32: Hessian and preconditioner products in FP32
-fisher32(P) = get(ENV, "GLASSO_FISHER_MATH", "fp64") == "fp32" ? Fisher32(P.L; parallel = parallel_fisher()) : nothing
+# Hessian and preconditioner products in FP32 (default; GLASSO_FISHER_MATH=fp64 for FP64). Same
+# objective to 1e-15 and the same Newton iterations on the suite; bayer01 numeric 207 s -> 128 s
+fisher32(P) = get(ENV, "GLASSO_FISHER_MATH", "fp32") == "fp32" ? Fisher32(P.L; parallel = parallel_fisher()) : nothing
 
 Base.size(M::FlatHessian) = (length(M.mask), length(M.mask))
 Base.eltype(::FlatHessian) = Float64
