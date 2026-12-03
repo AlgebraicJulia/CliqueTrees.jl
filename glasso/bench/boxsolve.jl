@@ -18,8 +18,9 @@
 using Krylov
 include(joinpath(@__DIR__, "parfisher.jl"))         # defines MF = CliqueTrees.Multifrontal
 # threaded copies / scatters of large update matrices in the multifrontal kernels: matrices with at
-# least GLASSO_COLFOR_MIN entries (default 2^16; a huge value turns it off)
-MF.COLFOR_MIN[] = parse(Int, get(ENV, "GLASSO_COLFOR_MIN", string(1 << 16)))
+# least GLASSO_COLFOR_MIN entries. Off by default: Julia threads between multithreaded BLAS calls
+# fight OpenBLAS's spinning threads (hcircuit numeric 21 s -> 74 s with 2^16)
+MF.COLFOR_MIN[] = parse(Int, get(ENV, "GLASSO_COLFOR_MIN", string(typemax(Int) >> 1)))
 
 mutable struct BoxProblem{F, L, H}
     F::F                        # factorization object; L = triangular(F)
