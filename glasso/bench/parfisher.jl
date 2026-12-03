@@ -44,13 +44,14 @@ end
 # split weight of a front: flops of its dense kernels, up to a constant
 frontcost(nn, na) = (nn + na)^3 + 1.0
 
-function ParFisher{T}(L; nthreads::Int = Threads.nthreads(), grain::Int = 8) where {T}
+function ParFisher{T}(L; nthreads::Int = Threads.nthreads(), grain::Int = 8, small::Int = 256) where {T}
     S = L.S
     res = S.res; rel = S.rel; chd = S.chd
     nf = length(CliqueTrees.vertices(res))
     na = [Int(MF.eltypedegree(rel, j)) for j in 1:nf]
     nn = [Int(MF.eltypedegree(res, j)) for j in 1:nf]
     parent = zeros(Int, nf); size_ = ones(Int, nf); W = [frontcost(nn[j], na[j]) for j in 1:nf]
+    big = nn .+ na                  # largest front of the subtree
 
     for j in 1:nf, i in MF.neighbors(chd, j)
         parent[i] = j
@@ -58,11 +59,12 @@ function ParFisher{T}(L; nthreads::Int = Threads.nthreads(), grain::Int = 8) whe
 
     for j in 1:nf                   # postorder: children before parents
         p = parent[j]
-        p > 0 && (size_[p] += size_[j]; W[p] += W[j])
+        p > 0 && (size_[p] += size_[j]; W[p] += W[j]; big[p] = max(big[p], big[j]))
     end
 
     # top-down split: take the heaviest subtree into the top part until every remaining subtree
-    # weighs at most total / (grain · nthreads)
+    # weighs at most total / (grain · nthreads) and has no front larger than `small` (larger fronts
+    # need BLAS threads: they stay in the top part)
     total = sum(W[j] for j in 1:nf if parent[j] == 0)
     limit = total / (grain * max(nthreads, 1))
     heap = [j for j in 1:nf if parent[j] == 0]
@@ -72,10 +74,12 @@ function ParFisher{T}(L; nthreads::Int = Threads.nthreads(), grain::Int = 8) whe
         k = argmax(W[heap]); r = heap[k]
         deleteat!(heap, k)
 
-        if W[r] > limit && size_[r] > 1 && nthreads > 1
+        split = W[r] > limit || big[r] > small
+
+        if split && size_[r] > 1 && nthreads > 1
             ntop += 1
             append!(heap, MF.neighbors(chd, r))
-        elseif W[r] > limit || nthreads == 1
+        elseif split || nthreads == 1
             ntop += 1               # a single heavy front: top part
         else
             push!(tasks, r)

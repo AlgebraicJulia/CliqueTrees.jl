@@ -281,21 +281,45 @@ function adj(tA::Val{:C}, A::AbstractMatrix)
     return adjoint(A)
 end
 
+# Run f(j) for j in rng, threaded over column chunks when the matrix is big (n × n entries above
+# COLFOR_MIN): the copies / scatters of the large fronts' update matrices are memory bound and
+# otherwise single-threaded while BLAS runs multithreaded around them. Columns are independent.
+const COLFOR_MIN = Ref(1 << 16)
+
+@inline function colfor(f::F, rng::AbstractUnitRange, n::Integer) where {F}
+    nt = nthreads()
+
+    if nt > 1 && n * n >= COLFOR_MIN[] && length(rng) >= 2nt
+        # balanced chunks of a lower triangle: column j costs about n - j
+        @threads :dynamic for t in 1:nt          # :dynamic: may be called from inside a threaded region
+            lo = first(rng); len = length(rng)
+            a = lo + round(Int, len * (1 - sqrt(1 - (t - 1) / nt)))
+            b = lo + round(Int, len * (1 - sqrt(1 - t / nt))) - 1
+            for j in a:b
+                f(j)
+            end
+        end
+    else
+        for j in rng
+            f(j)
+        end
+    end
+
+    return
+end
+
 function zerotri!(A::AbstractMatrix{T}, ind::AbstractVector, ::Val{UPLO}) where {UPLO, T}
     @assert size(A, 1) == size(A, 2)
     n = length(ind)
 
-    @inbounds for j in eachindex(ind)
-        indj = ind[j]
+    colfor(eachindex(ind), n) do j
+        @inbounds begin
+            indj = ind[j]
+            rng = UPLO === :L ? (j:n) : (1:j)
 
-        if UPLO === :L
-            rng = j:n
-        else
-            rng = 1:j
-        end
-
-        for i in rng
-            A[ind[i], indj] = zero(T)
+            for i in rng
+                A[ind[i], indj] = zero(T)
+            end
         end
     end
 
@@ -397,8 +421,8 @@ end
 function symmtri!(A::AbstractMatrix{T}, ::Val{:L}) where {T}
     n = size(A, 1)
 
-    @inbounds for j in axes(A, 2)
-        for i in 1:j - 1
+    colfor(axes(A, 2), n) do j
+        @inbounds for i in 1:j - 1
             A[i, j] = conj(A[j, i])
         end
     end
@@ -539,17 +563,14 @@ for (f, op) in [(:copy, :(=)), (:add, :(+=))]
         @assert size(A, 1) == size(A, 2) <= length(ind)
         n = size(A, 1)
 
-        @inbounds for j in axes(A, 2)
-            indj = ind[j]
+        colfor(axes(A, 2), n) do j
+            @inbounds begin
+                indj = ind[j]
+                rng = UPLO === :L ? (j:n) : (1:j)
 
-            if UPLO === :L
-                rng = j:n
-            else
-                rng = 1:j
-            end
-
-            for i in rng
-                $(Expr(op, :(A[i, j]), :(B[ind[i], indj])))
+                for i in rng
+                    $(Expr(op, :(A[i, j]), :(B[ind[i], indj])))
+                end
             end
         end
 
@@ -577,11 +598,13 @@ for (f, op) in [(:copy, :(=)), (:add, :(+=))]
         n = size(B, 1)
 
         if UPLO === :L
-            @inbounds for j in jstrt:jstop
-                indj = ind[j]
+            colfor(jstrt:jstop, n) do j
+                @inbounds begin
+                    indj = ind[j]
 
-                for i in j:n
-                    $(Expr(op, :(A[ind[i], indj]), :(B[i, j])))
+                    for i in j:n
+                        $(Expr(op, :(A[ind[i], indj]), :(B[i, j])))
+                    end
                 end
             end
         else

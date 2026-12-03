@@ -17,6 +17,9 @@
 
 using Krylov
 include(joinpath(@__DIR__, "parfisher.jl"))         # defines MF = CliqueTrees.Multifrontal
+# threaded copies / scatters of large update matrices in the multifrontal kernels: matrices with at
+# least GLASSO_COLFOR_MIN entries (default 2^16; a huge value turns it off)
+MF.COLFOR_MIN[] = parse(Int, get(ENV, "GLASSO_COLFOR_MIN", string(1 << 16)))
 
 mutable struct BoxProblem{F, L, H}
     F::F                        # factorization object; L = triangular(F)
@@ -218,8 +221,13 @@ Base.eltype(::FlatHessian) = Float64
 
 function LinearAlgebra.mul!(c::AbstractVector{Float64}, M::FlatHessian, b::AbstractVector{Float64})
     P = M.P; S = M.S; mask = M.mask; nd = length(S.Dval)
-    @views @. S.Dval = b[1:nd] * mask[1:nd] / 2
-    @views @. S.Lval = b[(nd + 1):end] * mask[(nd + 1):end] / 2
+    tmap(length(b)) do k                            # threaded: ~10⁸ entries on the large problems
+        @inbounds if k <= nd
+            S.Dval[k] = b[k] * mask[k] / 2
+        else
+            S.Lval[k - nd] = b[k] * mask[k] / 2
+        end
+    end
     if !isnothing(M.f32)
         fisher32!(M.f32, S, Val(!M.inv))
     elseif isnothing(M.pf)
@@ -227,9 +235,28 @@ function LinearAlgebra.mul!(c::AbstractVector{Float64}, M::FlatHessian, b::Abstr
     else
         par_fisher!(M.pf, FisherWork{Float64}(P.Mptr, P.Mval, P.Fval), P.B, P.L, S, Val(!M.inv))
     end
-    @views @. c[1:nd] = 2 * S.Dval * mask[1:nd] + (1 - mask[1:nd]) * b[1:nd]
-    @views @. c[(nd + 1):end] = 2 * S.Lval * mask[(nd + 1):end] + (1 - mask[(nd + 1):end]) * b[(nd + 1):end]
+    tmap(length(b)) do k
+        @inbounds begin
+            s = k <= nd ? S.Dval[k] : S.Lval[k - nd]
+            c[k] = 2 * s * mask[k] + (1 - mask[k]) * b[k]
+        end
+    end
     return c
+end
+
+# f(k) for k in 1:n, threaded in contiguous chunks
+function tmap(f::F, n::Int) where {F}
+    nt = Threads.nthreads()
+    if nt == 1 || n < 1 << 16
+        for k in 1:n; f(k); end
+        return
+    end
+    Threads.@threads :static for t in 1:nt
+        for k in (1 + div((t - 1) * n, nt)):div(t * n, nt)
+            f(k)
+        end
+    end
+    return
 end
 
 # projected gradient (KKT residual) in dual units: interior |g|, at a bound
