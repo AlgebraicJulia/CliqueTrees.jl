@@ -285,6 +285,8 @@ end
 # COLFOR_MIN): the copies / scatters of the large fronts' update matrices are memory bound and
 # otherwise single-threaded while BLAS runs multithreaded around them. Columns are independent.
 const COLFOR_MIN = Ref(1 << 16)
+# fisherroot_fwd!: one syr2k for the separator update when na > nn (false: two gemms, as before)
+const FWD_SYR2K = Ref(true)
 
 @inline function colfor(f::F, rng::AbstractUnitRange, n::Integer) where {F}
     nt = nthreads()

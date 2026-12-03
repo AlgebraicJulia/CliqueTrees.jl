@@ -21,6 +21,8 @@ include(joinpath(@__DIR__, "parfisher.jl"))         # defines MF = CliqueTrees.M
 # least GLASSO_COLFOR_MIN entries. Off by default: Julia threads between multithreaded BLAS calls
 # fight OpenBLAS's spinning threads (hcircuit numeric 21 s -> 74 s with 2^16)
 MF.COLFOR_MIN[] = parse(Int, get(ENV, "GLASSO_COLFOR_MIN", string(typemax(Int) >> 1)))
+# GLASSO_SYR2K=0: the separator update of the forward pass as two GEMMs (before: one SYR2K when na > nn)
+MF.FWD_SYR2K[] = get(ENV, "GLASSO_SYR2K", "1") != "0"
 
 mutable struct BoxProblem{F, L, H}
     F::F                        # factorization object; L = triangular(F)
@@ -280,8 +282,12 @@ end
 
 # projected Newton-CG from a feasible y
 function box_solve!(P::BoxProblem, y; tol = 1e-12, gtol = 1e-12, maxiter = 200, cgmaxiter = 200,
-        alpha = 0.01, beta = 0.5, epsfix = 1e-3, history = nothing, precond = :inverse)
+        alpha = 0.01, beta = 0.5, epsfix = 1e-3, history = nothing, precond = :inverse,
+        timers = Dict{String, Float64}())
     m = length(y)
+    for k in ("grad", "cg", "ls", "nls")
+        timers[k] = get(timers, k, 0.0)
+    end
     ok, f = box_eval!(P, y)
 
     # an infeasible start falls back to the center of the box, Wᵢⱼ = Sᵢⱼ:
@@ -303,8 +309,11 @@ function box_solve!(P::BoxProblem, y; tol = 1e-12, gtol = 1e-12, maxiter = 200, 
     wsf = Krylov.CgWorkspace(nflat, nflat, Vector{Float64})
 
     for it in 1:maxiter
-        box_grad!(g, P)
-        isnothing(f32) || refresh!(f32, P.B, P.L)       # this Newton step's factor and Σ in FP32
+        timers["grad"] += @elapsed begin
+            box_grad!(g, P)
+            isnothing(f32) || refresh!(f32, P.B, P.L)   # this Newton step's factor and Σ in FP32
+        end
+        timers["ccur"] = 1.0                            # P.C holds X at y
         pg = projgrad(y, g, P.lo, P.hi)
 
         # ε-active set (Bertsekas): at a bound, with the step pointing out
@@ -330,12 +339,14 @@ function box_solve!(P::BoxProblem, y; tol = 1e-12, gtol = 1e-12, maxiter = 200, 
             end
         end
 
+        tcg = time()
         if precond === :inverse
             Krylov.cg!(wsf, Hf, rflat; M = Pf, ldiv = false, atol = 0.0, rtol, itmax = cgmaxiter)
         else
             Krylov.cg!(wsf, Hf, rflat; M = Diagonal(pflat), ldiv = true, atol = 0.0, rtol, itmax = cgmaxiter)
         end
 
+        timers["cg"] += time() - tcg
         sol = Krylov.solution(wsf)
 
         for k in 1:m
@@ -347,7 +358,7 @@ function box_solve!(P::BoxProblem, y; tol = 1e-12, gtol = 1e-12, maxiter = 200, 
         drop < tol && pg < gtol && return true, y
 
         # projected Armijo search along y + t d
-        t = 1.0; accepted = false
+        t = 1.0; accepted = false; tls = time()
 
         while t > 1e-14
             @. yt = clamp(y + t * d, P.lo, P.hi)
@@ -357,15 +368,16 @@ function box_solve!(P::BoxProblem, y; tol = 1e-12, gtol = 1e-12, maxiter = 200, 
                 pred += free[k] ? t * g[k] * d[k] : g[k] * (yt[k] - y[k])
             end
 
-            okt, ft = box_eval!(P, yt)
+            okt, ft = box_eval!(P, yt); timers["nls"] += 1
 
             if okt && (ft <= f - alpha * pred || (drop < 1e-6 && ft <= f + 1e-12 * abs(f)))
-                y .= yt; f = ft; accepted = true
+                y .= yt; f = ft; accepted = true; timers["ccur"] = 0.0
                 break
             end
 
             t *= beta
         end
+        timers["ls"] += time() - tls
 
         if !accepted
             box_eval!(P, y)     # restore B at y
@@ -374,6 +386,33 @@ function box_solve!(P::BoxProblem, y; tol = 1e-12, gtol = 1e-12, maxiter = 200, 
     end
 
     return true, y
+end
+
+# the estimate (X on the diagonal and on the entries at a bound, both triangles) read off P.C, which
+# holds X at y after box_grad! (box_solve! records whether it is current in timers["ccur"]): the same
+# values estimate(P.F, σ) gets by refactoring and unfactorizing X, without those passes
+function estimate_box(P::BoxProblem, y)
+    S = P.L.S; perm = P.F.perm; n = P.n
+    atb(k) = y[k] <= P.lo[k] || y[k] >= P.hi[k]
+    nb = count(atb, eachindex(y))
+    I = Vector{Int}(undef, n + 2nb); J = similar(I); V = Vector{Float64}(undef, n + 2nb); q = 0
+
+    for f in vertices(S.res)
+        nn = MF.eltypedegree(S.res, f); Dp = S.Dptr[f]
+
+        for (r, v) in enumerate(neighbors(S.res, f))
+            q += 1; I[q] = J[q] = perm[v]; V[q] = P.C.Dval[Dp + (r - 1) * nn + r - 1]
+        end
+    end
+
+    for k in eachindex(y)
+        atb(k) || continue
+        x = MF.getflatindex(P.C, P.fill[k])
+        q += 1; I[q] = P.I[k]; J[q] = P.J[k]; V[q] = x
+        q += 1; I[q] = P.J[k]; J[q] = P.I[k]; V[q] = x
+    end
+
+    return sparse(I, J, V, n, n), nb
 end
 
 # graphical lasso by the boxed dual + certificate
@@ -391,6 +430,7 @@ function glasso_box(Y::Matrix{Float64}, λ::Real; δ = 0.25, maxext = 20, verbos
     gt = isnothing(gtol) ? 2e-10 * λ / maximum(d)^2 : gtol
 
     # initial pattern: the thresholded set
+    t_pat = time()
     I0 = Int[]; J0 = Int[]
 
     for j in 1:n, p in nzrange(Sb, j)
@@ -399,9 +439,10 @@ function glasso_box(Y::Matrix{Float64}, λ::Real; δ = 0.25, maxext = 20, verbos
     end
 
     pattern = sparse([I0; 1:n], [J0; 1:n], 1.0, n, n)
+    t_pat = time() - t_pat
     F0 = nothing; P = nothing; y = Float64[]
     t_symb = 0.0; t_solve = 0.0; t_cert = 0.0; t_setup = 0.0
-    log = Dict{String, Any}[]; kkt = NaN; Xhat = nothing
+    log = Dict{String, Any}[]; kkt = NaN; Xhat = nothing; t_final = 0.0; tms = Dict{String, Float64}()
 
     for ext in 1:maxext
         perm = isnothing(F0) ? nothing : collect(F0.perm)
@@ -433,11 +474,19 @@ function glasso_box(Y::Matrix{Float64}, λ::Real; δ = 0.25, maxext = 20, verbos
         end
 
         hist = Tuple{Float64, Float64, Int, Int}[]
-        t = @elapsed ok, y = box_solve!(P, y; tol, gtol = gt, history = hist, precond)
+        t = @elapsed ok, y = box_solve!(P, y; tol, gtol = gt, history = hist, precond, timers = tms)
         t_solve += t
         ok || error("boxed solve: infeasible start")
 
         # final factor of X on G̃; estimate = X on the entries at a bound
+        tfin = time()
+        if !certify && get(tms, "ccur", 0.0) == 1.0 && get(ENV, "GLASSO_FAST_ESTIMATE", "1") != "0"
+            Xhat, nb = estimate_box(P, y)
+            t_final += time() - tfin
+            push!(log, Dict{String, Any}("vars" => m, "atbound" => nb, "newton" => length(hist),
+                "cg" => sum(h -> h[3], hist; init = 0), "time_solve" => t))
+            break
+        end
         for k in eachindex(y)
             MF.setflatindex!(P.L, y[k] / 2, P.fill[k])
         end
@@ -451,6 +500,7 @@ function glasso_box(Y::Matrix{Float64}, λ::Real; δ = 0.25, maxext = 20, verbos
         end
 
         Xhat = estimate(P.F, σ)
+        t_final += time() - tfin
 
         if !certify
             push!(log, Dict{String, Any}("vars" => m, "atbound" => length(σ), "newton" => length(hist),
@@ -475,7 +525,9 @@ function glasso_box(Y::Matrix{Float64}, λ::Real; δ = 0.25, maxext = 20, verbos
     end
 
     stats = Dict{String, Any}("time_center" => t_center, "time_cov" => t_cov, "time_symbolic" => t_symb,
-        "time_setup" => t_setup, "time_numeric" => t_solve, "time_certify" => t_cert,
+        "time_setup" => t_setup, "time_numeric" => t_solve, "time_pattern" => t_pat, "time_final" => t_final,
+        "time_grad" => get(tms, "grad", 0.0), "time_cg" => get(tms, "cg", 0.0), "time_linesearch" => get(tms, "ls", 0.0),
+        "linesearch_evals" => get(tms, "nls", 0.0), "time_certify" => t_cert,
         "kkt_certified" => kkt, "extensions" => length(log), "time_total" => time() - t0, "round_log" => log)
 
     return Xhat, stats

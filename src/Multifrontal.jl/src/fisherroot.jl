@@ -292,9 +292,22 @@ function fisherroot_fwd_loop_snd!(
         #     U₂₂ ← U₂₂ +   L₂₁ Y₁₁ L₂₁ᴴ + α L₂₁ Y₂₁ᴴ + α Y₂₁ L₂₁ᴴ
         #     Y₂₁ ← Y₂₁ + α L₂₁ Y₁₁
         #
-        gemmt!(uplo, trN, trC, α, L₂₁, Y₂₁, one(T), U₂₂)
-        symm!(sdR, uplo, α, Y₁₁, L₂₁, one(T), Y₂₁)
-        gemmt!(uplo, trN, trC, α, Y₂₁, L₂₁, one(T), U₂₂)
+        if na > nn && FWD_SYR2K[]
+            #
+            # with Z = Y₂₁ + (α/2) L₂₁ Y₁₁,
+            #
+            #     U₂₂ ← U₂₂ + α (L₂₁ Zᴴ + Z L₂₁ᴴ)
+            #
+            # one rank-2k update (half the flops of two products) for one extra symm
+            #
+            symm!(sdR, uplo, α / 2, Y₁₁, L₂₁, one(T), Y₂₁)
+            syr2k!(uplo, trN, α, L₂₁, Y₂₁, one(T), U₂₂)
+            symm!(sdR, uplo, α / 2, Y₁₁, L₂₁, one(T), Y₂₁)
+        else
+            gemmt!(uplo, trN, trC, α, L₂₁, Y₂₁, one(T), U₂₂)
+            symm!(sdR, uplo, α, Y₁₁, L₂₁, one(T), Y₂₁)
+            gemmt!(uplo, trN, trC, α, Y₂₁, L₂₁, one(T), U₂₂)
+        end
         #
         #     Y₂₁ ← Y₂₁ L₁₁ᴴ
         #

@@ -258,30 +258,116 @@ end
 # FP32 copies of the factor B and of Σ (refreshed once per Newton step, after box_grad!), FP32 in
 # and out (converted on the way). The CG iteration itself stays in FP64; the products are an
 # inexact operator, as in any inexact Newton-CG. GLASSO_FISHER_MATH=fp32 selects it.
+# Cholesky factors of Σ₂₂ (the separator block of Σ at a front) for the fronts with a large separator.
+# Σ is fixed during a Newton step, so they are computed once per step (prepare) and the Hessian
+# product's scale pass (Y₂₁ ← Σ₂₂⁻¹ Y₂₁) uses them instead of factoring Σ₂₂ on every call: a saving of
+# na³/3 flops per cached front per product. Fronts with nn = 1 or na < cmin take MF's kernel unchanged.
+struct ScaleCache{T}
+    ptr::Vector{Int}            # ptr[j] > 0: factor of front j at val[ptr[j] : ptr[j] + na² - 1]
+    val::Vector{T}
+end
+
+function ScaleCache{T}(L; cmin::Int = 256) where {T}
+    S = L.S; nf = length(CliqueTrees.vertices(S.res))
+    ptr = zeros(Int, nf); p = 1
+    for j in 1:nf
+        na = Int(MF.eltypedegree(S.rel, j)); nn = Int(MF.eltypedegree(S.res, j))
+        if nn > 1 && na >= cmin
+            ptr[j] = p; p += na * na
+        end
+    end
+    return ScaleCache{T}(ptr, zeros(T, p - 1))
+end
+
+# MF.fisher_scale! (lower storage) with the cached factors. prepare = true: no product, compute the
+# factors (Y is scratch: the uncached fronts run the cheap non-inverse kernel on it).
+function scale_cached!(c::ScaleCache{T}, W::FisherWork{T}, L, S, Y, ::Val{INV}, prepare::Bool) where {T, INV}
+    Uptr, Uval, Fval = W.Uptr, W.Uval, W.Fval
+    St = L.S; res = St.res; rel = St.rel; chd = St.chd; uplo = L.uplo
+    lv = Val(:L)
+    ns = 0; Uptr[1] = 1
+
+    for j in reverse(CliqueTrees.vertices(res))
+        if c.ptr[j] == 0
+            ns, info = MF.fisher_scale_loop!(Uptr, Uval, Fval, St.Dptr, St.Lptr, L.Dval, L.Lval, S.Dval, S.Lval,
+                Y.Dval, Y.Lval, res, rel, chd, ns, j, uplo, Val(prepare ? false : INV))
+            MF.ispositive(info) && return info
+            continue
+        end
+
+        nn = Int(MF.eltypedegree(res, j)); na = Int(MF.eltypedegree(rel, j)); nj = nn + na
+        F = reshape(view(Fval, 1:nj * nj), nj, nj)
+        F₁₁ = view(F, 1:nn, 1:nn); F₂₁ = view(F, nn + 1:nj, 1:nn); F₂₂ = view(F, nn + 1:nj, nn + 1:nj)
+        Dp = St.Dptr[j]; Lp = St.Lptr[j]
+        S₁₁ = reshape(view(S.Dval, Dp:Dp + nn * nn - 1), nn, nn)
+        S₂₁ = reshape(view(S.Lval, Lp:Lp + nn * na - 1), na, nn)
+        Y₂₁ = reshape(view(Y.Lval, Lp:Lp + nn * na - 1), na, nn)
+        strt = Uptr[ns]
+        S₂₂ = reshape(view(Uval, strt:strt + na * na - 1), na, na)
+        ns -= 1
+        MF.copytri!(F₂₂, S₂₂, lv)
+        C = reshape(view(c.val, c.ptr[j]:c.ptr[j] + na * na - 1), na, na)
+
+        if prepare
+            copyto!(C, S₂₂)
+            info = MF.potrf!(lv, C)
+            MF.ispositive(info) && return info
+        elseif INV
+            MF.trsm!(lv, lv, Val(:N), Val(:N), one(T), C, Y₂₁)
+            MF.trsm!(lv, lv, Val(:C), Val(:N), one(T), C, Y₂₁)
+        else
+            MF.copyrec!(F₂₁, Y₂₁)
+            MF.symm!(lv, lv, one(T), S₂₂, F₂₁, zero(T), Y₂₁)
+        end
+
+        MF.copytri!(F₁₁, S₁₁, lv)
+        MF.copyrec!(F₂₁, S₂₁)
+
+        for i in MF.neighbors(chd, j)
+            ns += 1
+            MF.fisherroot_get_update!(F, Uptr, Uval, rel, ns, i, uplo)
+        end
+    end
+
+    return 0
+end
+
 mutable struct Fisher32
     B::Any                      # FP32 copies (ChordalTriangular{..., Float32})
     S::Any
     Y::Any                      # FP32 scratch
     W::FisherWork{Float32}
     pf::Union{Nothing, ParFisher{Float32}}
+    sc::Union{Nothing, ScaleCache{Float32}}
+    scok::Bool                  # sc holds this Newton step's factors
 end
 
+# GLASSO_SCALE_CACHE = minimum separator size of a cached front (0: no cache)
 function Fisher32(L; parallel::Bool = Threads.nthreads() > 1)
     B = similar(L, Float32); S = similar(L, Float32); Y = similar(L, Float32)
-    return Fisher32(B, S, Y, FisherWork{Float32}(L), parallel ? ParFisher{Float32}(L) : nothing)
+    cmin = parse(Int, get(ENV, "GLASSO_SCALE_CACHE", "256"))
+    sc = (parallel || cmin <= 0 || L.uplo !== Val(:L)) ? nothing : ScaleCache{Float32}(L; cmin)
+    return Fisher32(B, S, Y, FisherWork{Float32}(L), parallel ? ParFisher{Float32}(L) : nothing, sc, false)
 end
 
 function refresh!(f::Fisher32, B, S)
     f.B.Dval .= B.Dval; f.B.Lval .= B.Lval
     f.S.Dval .= S.Dval; f.S.Lval .= S.Lval
+    if !isnothing(f.sc)
+        f.scok = scale_cached!(f.sc, f.W, f.B, f.S, f.Y, Val(false), true) == 0
+    end
     return f
 end
 
 # Y ← fisher map of Y (FP64 in and out), computed in FP32
-function fisher32!(f::Fisher32, Y, inv::Val)
+function fisher32!(f::Fisher32, Y, inv::Val{INV}) where {INV}
     f.Y.Dval .= Y.Dval; f.Y.Lval .= Y.Lval
     W = f.W
-    if isnothing(f.pf)
+    if INV && f.scok
+        MF.fisherroot_bwd!(W.Uptr, W.Uval, W.Fval, f.B, f.Y, inv)
+        scale_cached!(f.sc, W, f.B, f.S, f.Y, inv, false)
+        MF.fisherroot_fwd!(W.Uptr, W.Uval, W.Fval, f.B, f.Y, inv)
+    elseif isnothing(f.pf)
         MF.fisher_impl!(W.Uptr, W.Uval, W.Fval, f.B, f.S, f.Y, inv)
     else
         par_fisher!(f.pf, W, f.B, f.S, f.Y, inv)
