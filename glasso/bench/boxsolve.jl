@@ -16,7 +16,7 @@
 # Prototype: mirrors complete_generic.jl using CliqueTrees internals.
 
 using Krylov
-const MF = CliqueTrees.Multifrontal
+include(joinpath(@__DIR__, "parfisher.jl"))         # defines MF = CliqueTrees.Multifrontal
 
 mutable struct BoxProblem{F, L, H}
     F::F                        # factorization object; L = triangular(F)
@@ -201,7 +201,17 @@ struct FlatHessian{P, T}
     mask::Vector{Float64}
     S::T                        # scratch triangular matrix
     inv::Bool                   # false: Hessian product; true: inverse-fisher preconditioner
+    pf::Union{Nothing, ParFisher{Float64}}   # tree-parallel passes (parfisher.jl); nothing: MF.fisher_impl!
+    f32::Union{Nothing, Fisher32}            # FP32 products (refreshed per Newton step), shared by H and P
 end
+
+FlatHessian(P, mask, S, inv::Bool, f32 = nothing) = FlatHessian(P, mask, S, inv, isnothing(f32) ? parfisher(P) : nothing, f32)
+
+# GLASSO_PARFISHER=0 selects the serial MF.fisher_impl! (the same result up to BLAS rounding)
+parallel_fisher() = Threads.nthreads() > 1 && get(ENV, "GLASSO_PARFISHER", "1") != "0"
+parfisher(P) = parallel_fisher() ? ParFisher{Float64}(P.L) : nothing
+# GLASSO_FISHER_MATH=fp32: Hessian and preconditioner products in FP32
+fisher32(P) = get(ENV, "GLASSO_FISHER_MATH", "fp64") == "fp32" ? Fisher32(P.L; parallel = parallel_fisher()) : nothing
 
 Base.size(M::FlatHessian) = (length(M.mask), length(M.mask))
 Base.eltype(::FlatHessian) = Float64
@@ -210,7 +220,13 @@ function LinearAlgebra.mul!(c::AbstractVector{Float64}, M::FlatHessian, b::Abstr
     P = M.P; S = M.S; mask = M.mask; nd = length(S.Dval)
     @views @. S.Dval = b[1:nd] * mask[1:nd] / 2
     @views @. S.Lval = b[(nd + 1):end] * mask[(nd + 1):end] / 2
-    MF.fisher_impl!(P.Mptr, P.Mval, P.Fval, P.B, P.L, S, Val(!M.inv))
+    if !isnothing(M.f32)
+        fisher32!(M.f32, S, Val(!M.inv))
+    elseif isnothing(M.pf)
+        MF.fisher_impl!(P.Mptr, P.Mval, P.Fval, P.B, P.L, S, Val(!M.inv))
+    else
+        par_fisher!(M.pf, FisherWork{Float64}(P.Mptr, P.Mval, P.Fval), P.B, P.L, S, Val(!M.inv))
+    end
     @views @. c[1:nd] = 2 * S.Dval * mask[1:nd] + (1 - mask[1:nd]) * b[1:nd]
     @views @. c[(nd + 1):end] = 2 * S.Lval * mask[(nd + 1):end] + (1 - mask[(nd + 1):end]) * b[(nd + 1):end]
     return c
@@ -250,12 +266,14 @@ function box_solve!(P::BoxProblem, y; tol = 1e-12, gtol = 1e-12, maxiter = 200, 
     ws = Krylov.CgWorkspace(m, m, Vector{Float64})
     nflat = length(P.L.Dval) + length(P.L.Lval)
     mask = zeros(nflat); rflat = zeros(nflat); pflat = ones(nflat)
-    Hf = FlatHessian(P, mask, similar(P.L), false)
-    Pf = FlatHessian(P, mask, similar(P.L), true)
+    f32 = fisher32(P)
+    Hf = FlatHessian(P, mask, similar(P.L), false, f32)
+    Pf = FlatHessian(P, mask, similar(P.L), true, f32)
     wsf = Krylov.CgWorkspace(nflat, nflat, Vector{Float64})
 
     for it in 1:maxiter
         box_grad!(g, P)
+        isnothing(f32) || refresh!(f32, P.B, P.L)       # this Newton step's factor and Σ in FP32
         pg = projgrad(y, g, P.lo, P.hi)
 
         # ε-active set (Bertsekas): at a bound, with the step pointing out
@@ -334,8 +352,10 @@ function glasso_box(Y::Matrix{Float64}, λ::Real; δ = 0.25, maxext = 20, verbos
     t0 = time()
     t_center = @elapsed center!(Y)
     # the band (1 - δ)λ < |S| is only needed by the certificate
-    t_cov = @elapsed Sb = band_covariance(Y, certify ? (1 - δ) * λ : λ)
-    Yt = copy(Y')                                          # N × n, for S on the embedding
+    t_cov = @elapsed begin
+        Yt = copy(Y')                                      # N × n, for S on the embedding
+        Sb = band_covariance(Y, certify ? (1 - δ) * λ : λ; Yt)
+    end
     d = [Sb[i, i] + λ for i in 1:n]
     gt = isnothing(gtol) ? 2e-10 * λ / maximum(d)^2 : gtol
 

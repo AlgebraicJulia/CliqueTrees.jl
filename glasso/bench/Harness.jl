@@ -211,9 +211,87 @@ function threshold_covariance(Y::Matrix{Float64}, λ::Real; diagshift::Real = 0.
 end
 
 # Raw covariance entries with |Sᵢⱼ| > μ, plus the diagonal (lower triangle).
-# Each tile's columns are split over threads; each thread scans its columns
+#
+# Default: FP32 prefilter. Column tiles of the lower triangle in FP32 (one SGEMM each, twice the FP64
+# rate) select candidates with a worst-case error margin, and every candidate is recomputed in FP64
+# and tested exactly, so the pattern is the FP64 one (up to the rounding of the FP64 dot products).
+# An entry is a candidate if
+#     |s̃ᵢⱼ| > (N - 1) μ - τ wᵢ wⱼ,   τ = 1.1 (2u + (N + 2) u),   u = 2⁻²⁴,   wᵢ = ‖yᵢ‖,
+# a bound on the FP32 dot product of the rounded rows (|Σ yᵢₖ yⱼₖ| ≤ ‖yᵢ‖‖yⱼ‖). Same rule as the GPU
+# (cuglasso cg_band_covariance, CG_MATH_FP32_PREFILTER). GLASSO_COV=fp64 selects the plain FP64 tiles.
+# `Yt` (N × n, = Yᵀ) may be passed to avoid a copy.
+function band_covariance(Y::Matrix{Float64}, μ::Real; Yt::Union{Nothing, Matrix{Float64}} = nothing,
+        prefilter::Bool = get(ENV, "GLASSO_COV", "fp32") != "fp64", maxbuf::Int = 1 << 28)
+    prefilter || return band_covariance_fp64(Y, μ)
+    n, N = size(Y); T = Threads.nthreads()
+    Yt = isnothing(Yt) ? copy(Y') : Yt
+    Y32 = Matrix{Float32}(Y)
+    w = Vector{Float64}(undef, n)
+    Threads.@threads for i in 1:n
+        @inbounds w[i] = sqrt(coldot(Yt, i, i))
+    end
+    u = 2.0^-24; τ = 1.1 * (2u + (N + 2) * u)
+    cut = (N - 1) * μ; scale = 1 / (N - 1)
+
+    block = clamp(maxbuf ÷ n, 64, n)
+    buf = Matrix{Float32}(undef, n, block)
+    colrows = [Int32[] for _ in 1:block]; colvals = [Float64[] for _ in 1:block]
+    colptr = Vector{Int}(undef, n + 1); colptr[1] = 1
+    rowval = Int32[]; nzval = Float64[]
+    sizehint!(rowval, 16n); sizehint!(nzval, 16n)
+
+    for j0 in 1:block:n
+        jr = j0:min(j0 + block - 1, n); nc = length(jr)
+        ir = j0:n
+        B = view(buf, 1:length(ir), 1:nc)
+        mul!(B, view(Y32, ir, :), view(Y32, jr, :)')
+
+        Threads.@threads :dynamic for c in 1:nc
+            j = jr[c]; r0 = j - j0 + 1
+            rows = colrows[c]; vals = colvals[c]
+            empty!(rows); empty!(vals)
+            wj = w[j]
+            push!(rows, j); push!(vals, coldot(Yt, j, j) * scale)       # diagonal, exact
+
+            @inbounds for r in (r0 + 1):length(ir)
+                i = j0 + r - 1
+                if abs(B[r, c]) > cut - τ * w[i] * wj
+                    s = coldot(Yt, i, j) * scale
+                    abs(s) > μ && (push!(rows, i); push!(vals, s))
+                end
+            end
+        end
+
+        for c in 1:nc
+            append!(rowval, colrows[c]); append!(nzval, colvals[c])
+            colptr[jr[c] + 1] = length(rowval) + 1
+        end
+    end
+
+    return SparseMatrixCSC(n, n, colptr, Vector{Int}(rowval), nzval)
+end
+
+# column dot product Ytᵢ · Ytⱼ, single-threaded (called from inside threaded loops: no nested BLAS)
+@inline function coldot(Yt::Matrix{Float64}, i::Int, j::Int)
+    N = size(Yt, 1); a = (i - 1) * N; b = (j - 1) * N
+    s1 = s2 = s3 = s4 = 0.0; k = 1
+
+    @inbounds while k + 3 <= N
+        s1 = muladd(Yt[a + k], Yt[b + k], s1); s2 = muladd(Yt[a + k + 1], Yt[b + k + 1], s2)
+        s3 = muladd(Yt[a + k + 2], Yt[b + k + 2], s3); s4 = muladd(Yt[a + k + 3], Yt[b + k + 3], s4)
+        k += 4
+    end
+
+    @inbounds while k <= N
+        s1 = muladd(Yt[a + k], Yt[b + k], s1); k += 1
+    end
+
+    return (s1 + s2) + (s3 + s4)
+end
+
+# Plain FP64 tiles. Each tile's columns are split over threads; each thread scans its columns
 # and appends to its own typed buffers, which are concatenated per tile.
-function band_covariance(Y::Matrix{Float64}, μ::Real)
+function band_covariance_fp64(Y::Matrix{Float64}, μ::Real)
     n = size(Y, 1); T = Threads.nthreads()
     I = Int[]; J = Int[]; V = Float64[]
     bufs = [(Int[], Int[], Float64[]) for _ in 1:T]
