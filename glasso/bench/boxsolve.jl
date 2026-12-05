@@ -394,6 +394,8 @@ function box_solve!(P::BoxProblem, y; tol = 1e-12, gtol = 1e-12, maxiter = 200, 
         end
     end
 
+    # out of Newton steps: refresh X at y so the estimate can be read off P.C
+    box_grad!(g, P); timers["ccur"] = 1.0
     return true, y
 end
 
@@ -488,7 +490,9 @@ function glasso_box(Y::Matrix{Float64}, λ::Real; δ = 0.25, maxext = 20, verbos
         end
 
         hist = Tuple{Float64, Float64, Int, Int}[]
-        t = @elapsed ok, y = box_solve!(P, y; tol, gtol = gt, history = hist, precond, timers = tms)
+        # GLASSO_MAXNEWTON caps the Newton steps (accuracy-vs-time experiments; default 200)
+        maxit = parse(Int, get(ENV, "GLASSO_MAXNEWTON", "200"))
+        t = @elapsed ok, y = box_solve!(P, y; tol, gtol = gt, history = hist, precond, timers = tms, maxiter = maxit)
         t_solve += t
         ok || error("boxed solve: infeasible start")
 
