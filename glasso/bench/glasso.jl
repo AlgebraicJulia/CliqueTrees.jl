@@ -101,8 +101,20 @@ end
 # symbolic factorization of the pattern of A with relaxed supernodes
 # (CliqueTrees' Relaxed partition; `amalgamate` above is the earlier
 # pattern-padding version, kept for comparison in bench/amalgamate.jl)
+# GLASSO_RELAX: "default" (Relaxed() defaults), "fund" (no merging: Fundamental), or
+# "n1,n2,n3,z1,z2,z3" (Relaxed thresholds). Merging pads fronts with zeros: cheaper factorizations,
+# but the fisher products' triangular work grows with nn³ (bayer01: 3.7 vs 1.6 TFLOP per product).
+function relax_snd()
+    r = get(ENV, "GLASSO_RELAX", "default")
+    r == "default" && return Relaxed()
+    r == "fund" && return Fundamental()
+    v = split(r, ",")
+    return Relaxed(; n1 = parse(Int, v[1]), n2 = parse(Int, v[2]), n3 = parse(Int, v[3]),
+        z1 = parse(Float64, v[4]), z2 = parse(Float64, v[5]), z3 = parse(Float64, v[6]))
+end
+
 function relaxed_symbolic(A::Symmetric; kw...)
-    return ChordalCholesky{:L}(A; snd = Relaxed(), kw...)
+    return ChordalCholesky{:L}(A; snd = relax_snd(), kw...)
 end
 
 # position of (i, j) in the column j of A, or 0

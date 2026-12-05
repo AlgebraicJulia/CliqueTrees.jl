@@ -307,6 +307,11 @@ function box_solve!(P::BoxProblem, y; tol = 1e-12, gtol = 1e-12, maxiter = 200, 
     Hf = FlatHessian(P, mask, similar(P.L), false, f32)
     Pf = FlatHessian(P, mask, similar(P.L), true, f32)
     wsf = Krylov.CgWorkspace(nflat, nflat, Vector{Float64})
+    # GLASSO_NEWTON = cg (default) | precond (d = P g, no CG) | cgN (CG capped at N iterations)
+    nd = get(ENV, "GLASSO_NEWTON", "cg")
+    newtondir = nd == "precond" ? :precond : :cg
+    startswith(nd, "cg") && length(nd) > 2 && (cgmaxiter = parse(Int, nd[3:end]))
+    pdir = zeros(nflat)
 
     for it in 1:maxiter
         timers["grad"] += @elapsed begin
@@ -340,21 +345,25 @@ function box_solve!(P::BoxProblem, y; tol = 1e-12, gtol = 1e-12, maxiter = 200, 
         end
 
         tcg = time()
-        if precond === :inverse
+        if precond === :inverse && newtondir === :precond
+            # the inverse-Fisher map is the exact inverse of the unmasked Hessian; with few variables
+            # fixed it is close to the masked Newton step: one product instead of a CG solve
+            mul!(pdir, Pf, rflat)
+        elseif precond === :inverse
             Krylov.cg!(wsf, Hf, rflat; M = Pf, ldiv = false, atol = 0.0, rtol, itmax = cgmaxiter)
         else
             Krylov.cg!(wsf, Hf, rflat; M = Diagonal(pflat), ldiv = true, atol = 0.0, rtol, itmax = cgmaxiter)
         end
 
         timers["cg"] += time() - tcg
-        sol = Krylov.solution(wsf)
+        sol = newtondir === :precond && precond === :inverse ? pdir : Krylov.solution(wsf)
 
         for k in 1:m
             d[k] = free[k] ? sol[P.fill[k]] : g[k] / P.H.prec[k]
         end
 
         drop = dot(rhs, d .* free)
-        isnothing(history) || push!(history, (pg, drop, Krylov.iteration_count(wsf), count(free)))
+        isnothing(history) || push!(history, (pg, drop, newtondir === :precond ? 1 : Krylov.iteration_count(wsf), count(free)))
         drop < tol && pg < gtol && return true, y
 
         # projected Armijo search along y + t d
@@ -417,7 +426,8 @@ end
 
 # graphical lasso by the boxed dual + certificate
 function glasso_box(Y::Matrix{Float64}, λ::Real; δ = 0.25, maxext = 20, verbose = true, relax = true,
-        tol = 1e-12, gtol = nothing, certify = false, precond = :inverse)
+        tol = 1e-12, gtol = nothing, certify = false, precond = Symbol(get(ENV, "GLASSO_PRECOND", "inverse")),
+        order = get(ENV, "GLASSO_ORDER", ""))
     n, N = size(Y)
     t0 = time()
     t_center = @elapsed center!(Y)
@@ -446,7 +456,11 @@ function glasso_box(Y::Matrix{Float64}, λ::Real; δ = 0.25, maxext = 20, verbos
 
     for ext in 1:maxext
         perm = isnothing(F0) ? nothing : collect(F0.perm)
-        t_symb += @elapsed F0 = if isnothing(perm)
+        t_symb += @elapsed F0 = if isnothing(perm) && !isempty(order)
+            # GLASSO_ORDER: elimination algorithm by name (AMF default, AMD, METIS, MMD, ...)
+            alg = getfield(CliqueTrees, Symbol(order))()
+            relax ? relaxed_symbolic(Symmetric(pattern, :L); alg) : ChordalCholesky{:L}(Symmetric(pattern, :L); alg)
+        elseif isnothing(perm)
             relax ? relaxed_symbolic(Symmetric(pattern, :L)) : ChordalCholesky{:L}(Symmetric(pattern, :L))
         else
             relax ? relaxed_symbolic(Symmetric(pattern, :L); alg = perm) : ChordalCholesky{:L}(Symmetric(pattern, :L); alg = perm)
