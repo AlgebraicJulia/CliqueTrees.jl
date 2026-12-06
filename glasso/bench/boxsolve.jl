@@ -285,9 +285,13 @@ function box_solve!(P::BoxProblem, y; tol = 1e-12, gtol = 1e-12, maxiter = 200, 
         alpha = 0.01, beta = 0.5, epsfix = 1e-3, history = nothing, precond = :inverse,
         timers = Dict{String, Float64}())
     m = length(y)
-    for k in ("grad", "cg", "ls", "nls")
+    for k in ("grad", "cg", "ls", "nls", "nhess", "nprec", "npass_grad")
         timers[k] = get(timers, k, 0.0)
     end
+    # GLASSO_FTOL = rtol > 0: stop before a Newton step when the last accepted step decreased f by <= rtol |n - f|
+    # (the C library's CUGLASSO_FTOL); 0 = off
+    ftol = parse(Float64, get(ENV, "GLASSO_FTOL", "0"))
+    lastdec = Inf
     ok, f = box_eval!(P, y)
 
     # an infeasible start falls back to the center of the box, Wᵢⱼ = Sᵢⱼ:
@@ -307,10 +311,17 @@ function box_solve!(P::BoxProblem, y; tol = 1e-12, gtol = 1e-12, maxiter = 200, 
     Hf = FlatHessian(P, mask, similar(P.L), false, f32)
     Pf = FlatHessian(P, mask, similar(P.L), true, f32)
     wsf = Krylov.CgWorkspace(nflat, nflat, Vector{Float64})
-    # GLASSO_NEWTON = cg (default) | precond (d = P g, no CG) | cgN (CG capped at N iterations)
+    # GLASSO_NEWTON = cg (default, Krylov.cg!) | precond (d = P g, no CG) | cgN (CG capped at N iterations)
+    #               | pcg (own PCG: stop test on the unpreconditioned residual before applying M, so the last
+    #                 iteration needs no preconditioner product) | pcgN (that, capped at N iterations)
     nd = get(ENV, "GLASSO_NEWTON", "cg")
-    newtondir = nd == "precond" ? :precond : :cg
-    startswith(nd, "cg") && length(nd) > 2 && (cgmaxiter = parse(Int, nd[3:end]))
+    newtondir = nd == "precond" ? :precond : startswith(nd, "pcg") ? :pcg : :cg
+    if newtondir === :pcg
+        length(nd) > 3 && (cgmaxiter = parse(Int, nd[4:end]))
+    elseif startswith(nd, "cg") && length(nd) > 2
+        cgmaxiter = parse(Int, nd[3:end])
+    end
+    xs = zeros(nflat); rs = zeros(nflat); zs = zeros(nflat); ps = zeros(nflat); aps = zeros(nflat)
     pdir = zeros(nflat)
 
     for it in 1:maxiter
@@ -319,7 +330,11 @@ function box_solve!(P::BoxProblem, y; tol = 1e-12, gtol = 1e-12, maxiter = 200, 
             isnothing(f32) || refresh!(f32, P.B, P.L)   # this Newton step's factor and Σ in FP32
         end
         timers["ccur"] = 1.0                            # P.C holds X at y
+        timers["npass_grad"] += 1
         pg = projgrad(y, g, P.lo, P.hi)
+        if ftol > 0 && lastdec <= ftol * abs(P.n - f)
+            return true, y
+        end
 
         # ε-active set (Bertsekas): at a bound, with the step pointing out
         ε = min(epsfix, norm(clamp.(y .+ g, P.lo, P.hi) .- y, Inf))
@@ -345,10 +360,31 @@ function box_solve!(P::BoxProblem, y; tol = 1e-12, gtol = 1e-12, maxiter = 200, 
         end
 
         tcg = time()
+        ncg = 0
         if precond === :inverse && newtondir === :precond
             # the inverse-Fisher map is the exact inverse of the unmasked Hessian; with few variables
             # fixed it is close to the masked Newton step: one product instead of a CG solve
-            mul!(pdir, Pf, rflat)
+            mul!(pdir, Pf, rflat); timers["nprec"] += 1; ncg = 1
+        elseif precond === :inverse && newtondir === :pcg
+            # PCG with the stop test on ‖r‖ / ‖r₀‖ before the preconditioner: the same iterates as
+            # Krylov.cg! with M (same α, β) but a different stop test, and no preconditioner product after
+            # the last iteration
+            fill!(xs, 0); copyto!(rs, rflat); r0 = norm(rs)
+            mul!(zs, Pf, rs); timers["nprec"] += 1
+            copyto!(ps, zs); rz = dot(rs, zs)
+            while ncg < cgmaxiter
+                mul!(aps, Hf, ps); timers["nhess"] += 1
+                pap = dot(ps, aps)
+                pap > 0 || break
+                α = rz / pap
+                @. xs += α * ps; @. rs -= α * aps
+                ncg += 1
+                (norm(rs) <= rtol * r0 || ncg >= cgmaxiter) && break
+                mul!(zs, Pf, rs); timers["nprec"] += 1
+                rzn = dot(rs, zs); β = rzn / rz; rz = rzn
+                @. ps = zs + β * ps
+            end
+            copyto!(pdir, xs)
         elseif precond === :inverse
             Krylov.cg!(wsf, Hf, rflat; M = Pf, ldiv = false, atol = 0.0, rtol, itmax = cgmaxiter)
         else
@@ -356,14 +392,18 @@ function box_solve!(P::BoxProblem, y; tol = 1e-12, gtol = 1e-12, maxiter = 200, 
         end
 
         timers["cg"] += time() - tcg
-        sol = newtondir === :precond && precond === :inverse ? pdir : Krylov.solution(wsf)
+        sol = newtondir in (:precond, :pcg) && precond === :inverse ? pdir : Krylov.solution(wsf)
+        if newtondir === :cg && precond === :inverse
+            ncg = Krylov.iteration_count(wsf)
+            timers["nhess"] += ncg; timers["nprec"] += ncg + 1
+        end
 
         for k in 1:m
             d[k] = free[k] ? sol[P.fill[k]] : g[k] / P.H.prec[k]
         end
 
         drop = dot(rhs, d .* free)
-        isnothing(history) || push!(history, (pg, drop, newtondir === :precond ? 1 : Krylov.iteration_count(wsf), count(free)))
+        isnothing(history) || push!(history, (pg, drop, ncg, count(free)))
         drop < tol && pg < gtol && return true, y
 
         # projected Armijo search along y + t d
@@ -380,6 +420,7 @@ function box_solve!(P::BoxProblem, y; tol = 1e-12, gtol = 1e-12, maxiter = 200, 
             okt, ft = box_eval!(P, yt); timers["nls"] += 1
 
             if okt && (ft <= f - alpha * pred || (drop < 1e-6 && ft <= f + 1e-12 * abs(f)))
+                lastdec = f - ft
                 y .= yt; f = ft; accepted = true; timers["ccur"] = 0.0
                 break
             end
@@ -483,7 +524,15 @@ function glasso_box(Y::Matrix{Float64}, λ::Real; δ = 0.25, maxext = 20, verbos
 
             if isnothing(v)
                 s = (P.lo[k] + P.hi[k]) / 4               # Sᵢⱼ
+                # GLASSO_START = thresh (default: the bound nearest zero) | center (W = S on the pattern)
+                #              | shrink<a> (thresholded value scaled by a ∈ (0, 1], toward a diagonal W)
+                st = get(ENV, "GLASSO_START", "thresh")
                 v = abs(s) > λ ? 2 * (s - copysign(λ, s)) : 0.0
+                if st == "center"
+                    v = 2 * s
+                elseif startswith(st, "shrink")
+                    v *= parse(Float64, st[7:end])
+                end
             end
 
             y[k] = clamp(v, P.lo[k], P.hi[k])
@@ -546,6 +595,7 @@ function glasso_box(Y::Matrix{Float64}, λ::Real; δ = 0.25, maxext = 20, verbos
         "time_setup" => t_setup, "time_numeric" => t_solve, "time_pattern" => t_pat, "time_final" => t_final,
         "time_grad" => get(tms, "grad", 0.0), "time_cg" => get(tms, "cg", 0.0), "time_linesearch" => get(tms, "ls", 0.0),
         "linesearch_evals" => get(tms, "nls", 0.0), "time_certify" => t_cert,
+        "n_hess" => get(tms, "nhess", 0.0), "n_prec" => get(tms, "nprec", 0.0), "n_grad" => get(tms, "npass_grad", 0.0),
         "kkt_certified" => kkt, "extensions" => length(log), "time_total" => time() - t0, "round_log" => log)
 
     return Xhat, stats
