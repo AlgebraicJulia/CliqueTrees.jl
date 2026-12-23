@@ -398,6 +398,8 @@ function symmtri!(A::AbstractMatrix{T}, ::Val{:L}) where {T}
     n = size(A, 1)
 
     @inbounds for j in axes(A, 2)
+        A[j, j] = real(A[j, j])
+
         for i in 1:j - 1
             A[i, j] = conj(A[j, i])
         end
@@ -410,6 +412,8 @@ function symmtri!(A::AbstractMatrix{T}, ::Val{:U}) where {T}
     n = size(A, 1)
 
     @inbounds for j in axes(A, 2)
+        A[j, j] = real(A[j, j])
+
         for i in j + 1:n
             A[i, j] = conj(A[j, i])
         end
