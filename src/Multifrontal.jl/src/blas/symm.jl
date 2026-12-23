@@ -247,11 +247,11 @@ function symm2!(::Val{:R}, ::Val{:L}, α, A::AbstractMatrix, B::AbstractMatrix, 
             Δ = α * B[i, j] * A[j, j]
 
             for k in j + 1:n
-                Δ += α * B[i, k] * conj(A[k, j])
+                Δ += α * B[i, k] * A[k, j]
             end
 
             for k in 1:j - 1
-                Δ += α * B[i, k] * A[j, k]
+                Δ += α * B[i, k] * conj(A[j, k])
             end
 
             if iszero(β)
@@ -273,11 +273,11 @@ function symm2!(::Val{:R}, ::Val{:U}, α, A::AbstractMatrix, B::AbstractMatrix, 
             Δ = α * B[i, j] * A[j, j]
 
             for k in 1:j - 1
-                Δ += α * B[i, k] * conj(A[k, j])
+                Δ += α * B[i, k] * A[k, j]
             end
 
             for k in j + 1:n
-                Δ += α * B[i, k] * A[j, k]
+                Δ += α * B[i, k] * conj(A[j, k])
             end
 
             if iszero(β)

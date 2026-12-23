@@ -1,4 +1,5 @@
 using CliqueTrees.Multifrontal: flatindices, setflatindex!, triangular, selinv!, complete!, fisherroot!, fisher!, amari!
+using CliqueTrees.Multifrontal: adj, complete_dense!, gemm!, symm!, syrk!, tri, trmm!, trsm!
 
 @testset "cholesky" begin
     matrices = ("685_bus", "Trefethen_500", "bcsstk26", "bcsstk13", "mhd1280b")
@@ -849,5 +850,129 @@ end
         N = nullspace(F)
         @test size(N, 2) == n - m
         @test norm(M * N) < 1e-10
+    end
+end
+
+@testset "kernels (complex)" begin
+    T = Complex{BigFloat}
+
+    for n in (10, 70)
+        A = rand(T, n, n) / n + I
+        H = A + A'
+
+        for UPLO in (:L, :U)
+            uplo = Val(UPLO)
+
+            for TRANS in (:N, :C)
+                X = zeros(T, n, n)
+                syrk!(uplo, Val(TRANS), true, A, false, X)
+                @test tri(uplo, Val(:N), X) ≈ tri(uplo, Val(:N), TRANS === :N ? A * A' : A' * A)
+            end
+
+            for SIDE in (:L, :R)
+                side = Val(SIDE)
+
+                if SIDE === :L
+                    B = rand(T, n, 2)
+                else
+                    B = rand(T, 2, n)
+                end
+
+                X = zero(B)
+                symm!(side, uplo, true, H, B, false, X)
+                @test X ≈ (SIDE === :L ? H * B : B * H)
+
+                for TRANS in (:N, :T, :C), DIAG in (:N, :U)
+                    trans = Val(TRANS); diag = Val(DIAG)
+                    L = adj(trans, Matrix(tri(uplo, diag, A)))
+
+                    X = copy(B)
+                    trmm!(side, uplo, trans, diag, true, A, X)
+                    @test X ≈ (SIDE === :L ? L * B : B * L)
+                    trsm!(side, uplo, trans, diag, true, A, X)
+                    @test X ≈ B
+                end
+            end
+        end
+    end
+
+    A = rand(T, 10, 10)
+    B = rand(T, 10, 10)
+
+    for TA in (:N, :T, :C), TB in (:N, :T, :C)
+        X = zeros(T, 10, 10)
+        gemm!(Val(TA), Val(TB), true, A, B, false, X)
+        @test X ≈ adj(Val(TA), A) * adj(Val(TB), B)
+    end
+end
+
+@testset "complex" begin
+    n = 40
+
+    for T in (ComplexF64, Complex{BigFloat}), UPLO in (:L, :U), snd in (Maximal(), Nodal())
+        A = SparseMatrixCSC{T}(sprand(ComplexF64, n, n, 0.05))
+        M = Hermitian(A * A' + I, UPLO)
+
+        b = rand(T, n)
+        B = rand(T, n, 4)
+        C = rand(T, 5, n)
+
+        for pivot in (NoPivot(), RowMaximum())
+            for F in (cholesky!(ChordalCholesky{UPLO}(M; snd), pivot), ldlt!(ChordalLDLt{UPLO}(M; snd), pivot))
+                @test Matrix(F) ≈ M
+                @test M * (F \ b) ≈ b
+                @test M * (F \ B) ≈ B
+                @test (C / F) * M ≈ C
+                @test F * b ≈ M * b
+                @test F * B ≈ M * B
+                @test C * F ≈ C * M
+            end
+        end
+
+        F = cholesky!(ChordalCholesky{UPLO}(M; snd))
+        S = selinv!(copy(F))
+        N = F.P * inv(Matrix(M)) * F.P'
+
+        @test tri(Val(UPLO), Val(:N), complete_dense!(zeros(T, n, n), triangular(S))) ≈ tri(Val(UPLO), Val(:N), N)
+        @test all(isapprox(N[i, j], v; rtol=1e-6, atol=1e-14) for (i, j, v) in zip(findnz(triangular(S))...))
+        @test triangular(complete!(copy(S))) ≈ triangular(F)
+
+        # directions with the sparsity pattern of M
+        Y = copyto!(similar(F), Hermitian(A * Diagonal(rand(n)) * A', UPLO))
+        Z = copyto!(similar(F), Hermitian(A * Diagonal(rand(n)) * A', UPLO))
+        Ym = Hermitian(Matrix(triangular(Y)), UPLO)
+        Zm = Hermitian(Matrix(triangular(Z)), UPLO)
+
+        G = fisher!(copy(Y), F, S; inv=false)
+        E = N * Ym * N
+        @test all(isapprox(E[i, j], v; rtol=1e-6, atol=1e-14) for (i, j, v) in zip(findnz(triangular(G))...))
+        @test triangular(fisher!(copy(G), F, S; inv=true)) ≈ triangular(Y)
+
+        R = fisherroot!(copy(Y), F, S; adj=false, inv=false)
+        @test triangular(fisherroot!(copy(R), F, S; adj=true, inv=false)) ≈ triangular(G)
+        @test triangular(fisherroot!(copy(R), F, S; adj=false, inv=true)) ≈ triangular(Y)
+
+        G = amari!(similar(F), copy(Y), copy(Z), F, S; inv=false)
+        E = -(N * Ym * N * Zm * N + N * Zm * N * Ym * N)
+        @test all(isapprox(E[i, j], v; rtol=1e-6, atol=1e-14) for (i, j, v) in zip(findnz(triangular(G))...))
+    end
+
+    # M is nearly singular, and dot(M, fisher(M)) = n
+    n = 12
+
+    for UPLO in (:L, :U), snd in (Maximal(), Nodal())
+        A = tril(triu(rand(ComplexF64, n, n), -5)) + I
+        A[:, 6:7] *= 1e-5
+        M = Hermitian(sparse(A * A'), UPLO)
+
+        F = cholesky!(ChordalCholesky{UPLO}(M; snd))
+        S = selinv!(copy(F))
+        Y = copyto!(similar(F), M)
+        G = fisher!(copy(Y), F, S; inv=false)
+
+        Ym = Hermitian(Matrix(triangular(Y)), UPLO)
+        Gm = Hermitian(Matrix(triangular(G)), UPLO)
+        @test dot(Ym, Gm) ≈ n rtol=1e-3
+        @test norm(imag(diag(triangular(G)))) < 1e-3
     end
 end

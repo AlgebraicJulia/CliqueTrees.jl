@@ -122,7 +122,7 @@ function unchol_loop!(
     ) where {UPLO, DIAG, T, I <: Integer}
     nn = eltypedegree(res, j)
 
-    if isone(nn)
+    if (T <: Real || UPLO === :L) && isone(nn)
         return unchol_loop_nod!(
             Mptr, Mval,
             Dptr, Dval,

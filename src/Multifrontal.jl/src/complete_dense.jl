@@ -167,10 +167,10 @@ function complete_dense_loop!(
         #
         if UPLO === :L
             trsm!(Val(:L), Val(:L), Val(:N), Val(:N), one(T), W₂₂, W₂₁)
-            trsm!(Val(:L), Val(:L), Val(:T), Val(:N), one(T), W₂₂, W₂₁)
+            trsm!(Val(:L), Val(:L), Val(:C), Val(:N), one(T), W₂₂, W₂₁)
         else
             trsm!(Val(:R), Val(:U), Val(:N), Val(:N), one(T), W₂₂, W₂₁)
-            trsm!(Val(:R), Val(:U), Val(:T), Val(:N), one(T), W₂₂, W₂₁)
+            trsm!(Val(:R), Val(:U), Val(:C), Val(:N), one(T), W₂₂, W₂₁)
         end
         #
         # W₃₁ ← W₃₂ W₂₁  (for :U, transposed: W₃₁ ← W₂₁ W₃₂)
@@ -227,7 +227,7 @@ function complete_dense_gather!(
                 if i > j
                     L₃₂[i₃, j₁] = X[i, j]
                 else
-                    L₃₂[i₃, j₁] = X[j, i]
+                    L₃₂[i₃, j₁] = conj(X[j, i])
                 end
             end
         end
@@ -274,7 +274,7 @@ function complete_dense_gather!(
                 j₁ += 1
 
                 if i < j
-                    L₃₂[j₁, i₃] = X[i, j]
+                    L₃₂[j₁, i₃] = conj(X[i, j])
                 else
                     L₃₂[j₁, i₃] = X[j, i]
                 end

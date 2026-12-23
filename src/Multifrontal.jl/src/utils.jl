@@ -269,15 +269,15 @@ function sym(::Val{UPLO}, A::AbstractMatrix) where {UPLO}
     return Hermitian(A, UPLO)
 end
 
-function adj(tA::Val{:N}, A::AbstractMatrix)
+function adj(tA::Val{:N}, A::Union{Number, AbstractMatrix})
     return A
 end
 
-function adj(tA::Val{:T}, A::AbstractMatrix)
+function adj(tA::Val{:T}, A::Union{Number, AbstractMatrix})
     return transpose(A)
 end
 
-function adj(tA::Val{:C}, A::AbstractMatrix)
+function adj(tA::Val{:C}, A::Union{Number, AbstractMatrix})
     return adjoint(A)
 end
 
@@ -398,6 +398,8 @@ function symmtri!(A::AbstractMatrix{T}, ::Val{:L}) where {T}
     n = size(A, 1)
 
     @inbounds for j in axes(A, 2)
+        A[j, j] = real(A[j, j])
+
         for i in 1:j - 1
             A[i, j] = conj(A[j, i])
         end
@@ -410,6 +412,8 @@ function symmtri!(A::AbstractMatrix{T}, ::Val{:U}) where {T}
     n = size(A, 1)
 
     @inbounds for j in axes(A, 2)
+        A[j, j] = real(A[j, j])
+
         for i in j + 1:n
             A[i, j] = conj(A[j, i])
         end
