@@ -126,7 +126,7 @@ function fisherroot_fwd_loop!(
     ) where {UPLO, T, I <: Integer, INV}
     nn = eltypedegree(res, j)
 
-    if isone(nn)
+    if T <: Real && isone(nn)
         return fisherroot_fwd_loop_nod!(
             Uptr, Uval, Fval,
             Dptr, Lptr,
@@ -527,7 +527,7 @@ function fisherroot_bwd_loop!(
     ) where {UPLO, T, I <: Integer, INV}
     nn = eltypedegree(res, j)
 
-    if isone(nn)
+    if T <: Real && isone(nn)
         return fisherroot_bwd_loop_nod!(
             Uptr, Uval, Fval,
             Dptr, Lptr,
@@ -914,7 +914,7 @@ function fisherroot_scale_loop!(
     ) where {UPLO, T, I <: Integer, ADJ, INV}
     nn = eltypedegree(res, j)
 
-    if isone(nn)
+    if (T <: Real || UPLO === :L) && isone(nn)
         return fisherroot_scale_loop_nod!(
             Uptr, Uval, Fval,
             Dptr, Lptr,

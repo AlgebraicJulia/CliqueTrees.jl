@@ -110,7 +110,7 @@ function selinv_loop!(
     ) where {UPLO, T, I <: Integer}
     nn = eltypedegree(res, j)
 
-    if isone(nn)
+    if (T <: Real || UPLO === :L) && isone(nn)
         return selinv_loop_nod!(
             Mptr, Mval,
             Dptr, Dval,

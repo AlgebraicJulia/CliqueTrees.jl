@@ -122,7 +122,7 @@ function fisher_scale_loop!(
     ) where {UPLO, T, I <: Integer, INV}
     nn = eltypedegree(res, j)
 
-    if isone(nn)
+    if (T <: Real || UPLO === :L) && isone(nn)
         return fisher_scale_loop_nod!(
             Uptr, Uval, Fval,
             Dptr, Lptr,
