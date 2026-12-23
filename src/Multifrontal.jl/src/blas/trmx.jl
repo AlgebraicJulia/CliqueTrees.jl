@@ -3,19 +3,19 @@
 function trmx2!(side::Val{SIDE}, uplo::Val{UPLO}, trans::Val{TRANS}, diag::Val{DIAG}, A::AbstractMatrix, B::AbstractVecOrMat) where {SIDE, UPLO, TRANS, DIAG}
     # Multiply uses opposite direction from solve
     if isforward(UPLO, TRANS, SIDE)
-        trmx2_bwd!(side, uplo, diag, A, B)
+        trmx2_bwd!(side, uplo, trans, diag, A, B)
     else
-        trmx2_fwd!(side, uplo, diag, A, B)
+        trmx2_fwd!(side, uplo, trans, diag, A, B)
     end
 end
 
-function trmx2_fwd!(::Val{:R}, ::Val{UPLO}, ::Val{DIAG}, A::AbstractMatrix, B::AbstractVecOrMat) where {UPLO, DIAG}
+function trmx2_fwd!(::Val{:R}, ::Val{UPLO}, trans::Val, ::Val{DIAG}, A::AbstractMatrix, B::AbstractVecOrMat) where {UPLO, DIAG}
     @inbounds @fastmath for j in axes(A, 1)
         for k in 1:j - 1
             if UPLO === :L
-                Akj = A[j, k]
+                Akj = adj(trans, A[j, k])
             else
-                Akj = A[k, j]
+                Akj = adj(trans, A[k, j])
             end
 
             for i in axes(B, 1)
@@ -24,7 +24,7 @@ function trmx2_fwd!(::Val{:R}, ::Val{UPLO}, ::Val{DIAG}, A::AbstractMatrix, B::A
         end
 
         if DIAG === :N
-            Ajj = A[j, j]
+            Ajj = adj(trans, A[j, j])
 
             for i in axes(B, 1)
                 B[i, j] *= Ajj
@@ -33,28 +33,28 @@ function trmx2_fwd!(::Val{:R}, ::Val{UPLO}, ::Val{DIAG}, A::AbstractMatrix, B::A
     end
 end
 
-function trmx2_fwd!(::Val{:L}, ::Val{UPLO}, ::Val{DIAG}, A::AbstractMatrix, B::AbstractVecOrMat) where {UPLO, DIAG}
+function trmx2_fwd!(::Val{:L}, ::Val{UPLO}, trans::Val, ::Val{DIAG}, A::AbstractMatrix, B::AbstractVecOrMat) where {UPLO, DIAG}
     @inbounds @fastmath for j in axes(A, 1)
         for i in axes(B, 2)
             for k in 1:j - 1
                 if UPLO === :U
-                    B[k, i] += A[k, j] * B[j, i]
+                    B[k, i] += adj(trans, A[k, j]) * B[j, i]
                 else
-                    B[k, i] += A[j, k] * B[j, i]
+                    B[k, i] += adj(trans, A[j, k]) * B[j, i]
                 end
             end
 
             if DIAG === :N
-                B[j, i] *= A[j, j]
+                B[j, i] *= adj(trans, A[j, j])
             end
         end
     end
 end
 
-function trmx2_bwd!(::Val{:R}, ::Val{UPLO}, ::Val{DIAG}, A::AbstractMatrix, B::AbstractVecOrMat) where {UPLO, DIAG}
+function trmx2_bwd!(::Val{:R}, ::Val{UPLO}, trans::Val, ::Val{DIAG}, A::AbstractMatrix, B::AbstractVecOrMat) where {UPLO, DIAG}
     @inbounds @fastmath for j in reverse(axes(A, 1))
         if DIAG === :N
-            Ajj = A[j, j]
+            Ajj = adj(trans, A[j, j])
 
             for i in axes(B, 1)
                 B[i, j] *= Ajj
@@ -63,9 +63,9 @@ function trmx2_bwd!(::Val{:R}, ::Val{UPLO}, ::Val{DIAG}, A::AbstractMatrix, B::A
 
         for k in 1:j - 1
             if UPLO === :L
-                Akj = A[j, k]
+                Akj = adj(trans, A[j, k])
             else
-                Akj = A[k, j]
+                Akj = adj(trans, A[k, j])
             end
 
             for i in axes(B, 1)
@@ -75,18 +75,18 @@ function trmx2_bwd!(::Val{:R}, ::Val{UPLO}, ::Val{DIAG}, A::AbstractMatrix, B::A
     end
 end
 
-function trmx2_bwd!(::Val{:L}, ::Val{UPLO}, ::Val{DIAG}, A::AbstractMatrix, B::AbstractVecOrMat) where {UPLO, DIAG}
+function trmx2_bwd!(::Val{:L}, ::Val{UPLO}, trans::Val, ::Val{DIAG}, A::AbstractMatrix, B::AbstractVecOrMat) where {UPLO, DIAG}
     @inbounds @fastmath for j in reverse(axes(A, 1))
         for i in axes(B, 2)
             if DIAG === :N
-                B[j, i] *= A[j, j]
+                B[j, i] *= adj(trans, A[j, j])
             end
 
             for k in 1:j - 1
                 if UPLO === :U
-                    B[j, i] += A[k, j] * B[k, i]
+                    B[j, i] += adj(trans, A[k, j]) * B[k, i]
                 else
-                    B[j, i] += A[j, k] * B[k, i]
+                    B[j, i] += adj(trans, A[j, k]) * B[k, i]
                 end
             end
         end

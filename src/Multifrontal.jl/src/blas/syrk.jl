@@ -113,17 +113,17 @@ function syrk!(uplo::Val{UPLO}, trans::Val{TRANS}, α, W::AbstractVector{T}, A::
             C₂₁ = view(C, m + 1:n, 1:m)
 
             if TRANS === :N
-                gemm!(Val(:N), Val(:T), α, W, A₂, A₁, D, β, C₂₁, diag)
+                gemm!(Val(:N), Val(:C), α, W, A₂, A₁, D, β, C₂₁, diag)
             else
-                gemm!(Val(:T), Val(:N), α, W, A₂, A₁, D, β, C₂₁, diag)
+                gemm!(Val(:C), Val(:N), α, W, A₂, A₁, D, β, C₂₁, diag)
             end
         else
             C₁₂ = view(C, 1:m, m + 1:n)
 
             if TRANS === :N
-                gemm!(Val(:N), Val(:T), α, W, A₁, A₂, D, β, C₁₂, diag)
+                gemm!(Val(:N), Val(:C), α, W, A₁, A₂, D, β, C₁₂, diag)
             else
-                gemm!(Val(:T), Val(:N), α, W, A₁, A₂, D, β, C₁₂, diag)
+                gemm!(Val(:C), Val(:N), α, W, A₁, A₂, D, β, C₁₂, diag)
             end
         end
 

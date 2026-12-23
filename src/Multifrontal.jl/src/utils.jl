@@ -269,15 +269,15 @@ function sym(::Val{UPLO}, A::AbstractMatrix) where {UPLO}
     return Hermitian(A, UPLO)
 end
 
-function adj(tA::Val{:N}, A::AbstractMatrix)
+function adj(tA::Val{:N}, A::Union{Number, AbstractMatrix})
     return A
 end
 
-function adj(tA::Val{:T}, A::AbstractMatrix)
+function adj(tA::Val{:T}, A::Union{Number, AbstractMatrix})
     return transpose(A)
 end
 
-function adj(tA::Val{:C}, A::AbstractMatrix)
+function adj(tA::Val{:C}, A::Union{Number, AbstractMatrix})
     return adjoint(A)
 end
 

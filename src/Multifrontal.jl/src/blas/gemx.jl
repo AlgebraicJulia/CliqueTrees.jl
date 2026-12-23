@@ -253,7 +253,7 @@ function gemx_col!(tA::Val{TA}, tB::Val{TB}, C::AbstractMatrix, A::AbstractMatri
                 if TB === :N
                     Bpj = B[p, j0 + j - 1]
                 else
-                    Bpj = conj(B[j0 + j - 1, p])
+                    Bpj = adj(tB, B[j0 + j - 1, p])
                 end
 
                 BP[off + (p - 1) * GEMX_NR + j] = α * Bpj
@@ -272,7 +272,7 @@ function gemx_col!(tA::Val{TA}, tB::Val{TB}, C::AbstractMatrix, A::AbstractMatri
                 if TA === :N
                     Aip = A[i0 + i - 1, p]
                 else
-                    Aip = conj(A[p, i0 + i - 1])
+                    Aip = adj(tA, A[p, i0 + i - 1])
                 end
 
                 AP[off + (p - 1) * GEMX_MR + i] = Aip

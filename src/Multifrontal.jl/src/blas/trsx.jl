@@ -2,19 +2,19 @@
 
 function trsx2!(side::Val{SIDE}, uplo::Val{UPLO}, trans::Val{TRANS}, diag::Val{DIAG}, A::AbstractMatrix, B::AbstractVecOrMat) where {SIDE, UPLO, TRANS, DIAG}
     if isforward(UPLO, TRANS, SIDE)
-        trsx2_fwd!(side, uplo, diag, A, B)
+        trsx2_fwd!(side, uplo, trans, diag, A, B)
     else
-        trsx2_bwd!(side, uplo, diag, A, B)
+        trsx2_bwd!(side, uplo, trans, diag, A, B)
     end
 end
 
-function trsx2_fwd!(::Val{:R}, ::Val{UPLO}, ::Val{DIAG}, A::AbstractMatrix, B::AbstractVecOrMat) where {UPLO, DIAG}
+function trsx2_fwd!(::Val{:R}, ::Val{UPLO}, trans::Val, ::Val{DIAG}, A::AbstractMatrix, B::AbstractVecOrMat) where {UPLO, DIAG}
     @inbounds @fastmath for j in axes(A, 1)
         for k in 1:j - 1
             if UPLO === :L
-                Akj = A[j, k]
+                Akj = adj(trans, A[j, k])
             else
-                Akj = A[k, j]
+                Akj = adj(trans, A[k, j])
             end
 
             for i in axes(B, 1)
@@ -23,7 +23,7 @@ function trsx2_fwd!(::Val{:R}, ::Val{UPLO}, ::Val{DIAG}, A::AbstractMatrix, B::A
         end
 
         if DIAG === :N
-            iAjj = inv(A[j, j])
+            iAjj = inv(adj(trans, A[j, j]))
 
             for i in axes(B, 1)
                 B[i, j] *= iAjj
@@ -32,7 +32,7 @@ function trsx2_fwd!(::Val{:R}, ::Val{UPLO}, ::Val{DIAG}, A::AbstractMatrix, B::A
     end
 end
 
-function trsx2_fwd!(::Val{:L}, ::Val{:L}, ::Val{DIAG}, A::AbstractMatrix, B::AbstractVecOrMat) where {DIAG}
+function trsx2_fwd!(::Val{:L}, ::Val{:L}, ::Val{:N}, ::Val{DIAG}, A::AbstractMatrix, B::AbstractVecOrMat) where {DIAG}
     n = size(A, 1)
 
     @inbounds @fastmath for i in axes(B, 2)
@@ -50,7 +50,7 @@ function trsx2_fwd!(::Val{:L}, ::Val{:L}, ::Val{DIAG}, A::AbstractMatrix, B::Abs
     end
 end
 
-function trsx2_fwd!(::Val{:L}, ::Val{:U}, ::Val{DIAG}, A::AbstractMatrix, B::AbstractVecOrMat) where {DIAG}
+function trsx2_fwd!(::Val{:L}, ::Val{:U}, trans::Val, ::Val{DIAG}, A::AbstractMatrix, B::AbstractVecOrMat) where {DIAG}
     n = size(A, 1)
 
     @inbounds @fastmath for j in 1:n
@@ -58,22 +58,22 @@ function trsx2_fwd!(::Val{:L}, ::Val{:U}, ::Val{DIAG}, A::AbstractMatrix, B::Abs
             Δ = zero(promote_eltype(A, B))
 
             for k in 1:j - 1
-                Δ += A[k, j] * B[k, i]
+                Δ += adj(trans, A[k, j]) * B[k, i]
             end
 
             B[j, i] -= Δ
 
             if DIAG === :N
-                B[j, i] /= A[j, j]
+                B[j, i] /= adj(trans, A[j, j])
             end
         end
     end
 end
 
-function trsx2_bwd!(::Val{:R}, ::Val{UPLO}, ::Val{DIAG}, A::AbstractMatrix, B::AbstractVecOrMat) where {UPLO, DIAG}
+function trsx2_bwd!(::Val{:R}, ::Val{UPLO}, trans::Val, ::Val{DIAG}, A::AbstractMatrix, B::AbstractVecOrMat) where {UPLO, DIAG}
     @inbounds @fastmath for j in reverse(axes(A, 1))
         if DIAG === :N
-            iAjj = inv(A[j, j])
+            iAjj = inv(adj(trans, A[j, j]))
 
             for i in axes(B, 1)
                 B[i, j] *= iAjj
@@ -82,9 +82,9 @@ function trsx2_bwd!(::Val{:R}, ::Val{UPLO}, ::Val{DIAG}, A::AbstractMatrix, B::A
 
         for k in 1:j - 1
             if UPLO === :L
-                Akj = A[j, k]
+                Akj = adj(trans, A[j, k])
             else
-                Akj = A[k, j]
+                Akj = adj(trans, A[k, j])
             end
 
             for i in axes(B, 1)
@@ -94,7 +94,7 @@ function trsx2_bwd!(::Val{:R}, ::Val{UPLO}, ::Val{DIAG}, A::AbstractMatrix, B::A
     end
 end
 
-function trsx2_bwd!(::Val{:R}, ::Val{:L}, ::Val{DIAG}, A::AbstractMatrix, B::AbstractVecOrMat) where {DIAG}
+function trsx2_bwd!(::Val{:R}, ::Val{:L}, ::Val{:N}, ::Val{DIAG}, A::AbstractMatrix, B::AbstractVecOrMat) where {DIAG}
     n = size(A, 1)
 
     @inbounds @fastmath for j in n:-1:1
@@ -116,19 +116,19 @@ function trsx2_bwd!(::Val{:R}, ::Val{:L}, ::Val{DIAG}, A::AbstractMatrix, B::Abs
     end
 end
 
-function trsx2_bwd!(::Val{:L}, ::Val{:L}, ::Val{DIAG}, A::AbstractMatrix, B::AbstractVecOrMat) where {DIAG}
+function trsx2_bwd!(::Val{:L}, ::Val{:L}, trans::Val, ::Val{DIAG}, A::AbstractMatrix, B::AbstractVecOrMat) where {DIAG}
     n = size(A, 1)
 
     @inbounds @fastmath for j in n:-1:1
         if DIAG === :N
-            iAjj = inv(A[j, j])
+            iAjj = inv(adj(trans, A[j, j]))
         end
 
         for i in axes(B, 2)
             Δ = zero(promote_eltype(A, B))
 
             for k in j + 1:n
-                Δ += A[k, j] * B[k, i]
+                Δ += adj(trans, A[k, j]) * B[k, i]
             end
 
             B[j, i] -= Δ
@@ -140,7 +140,7 @@ function trsx2_bwd!(::Val{:L}, ::Val{:L}, ::Val{DIAG}, A::AbstractMatrix, B::Abs
     end
 end
 
-function trsx2_bwd!(::Val{:L}, ::Val{:U}, ::Val{DIAG}, A::AbstractMatrix, B::AbstractVecOrMat) where {DIAG}
+function trsx2_bwd!(::Val{:L}, ::Val{:U}, ::Val{:N}, ::Val{DIAG}, A::AbstractMatrix, B::AbstractVecOrMat) where {DIAG}
     n = size(A, 1)
 
     @inbounds @fastmath for i in axes(B, 2)
