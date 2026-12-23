@@ -6,7 +6,7 @@ function pstrf_pivot!(uplo::Val, A::AbstractMatrix{T}, D::AbstractVector, P::Abs
     if R isa NoRegularization && iszero(S[j])
         maxval = abs(D[j])
     else
-        maxval = real(S[j]) * D[j]
+        maxval = real(S[j]) * real(D[j])
     end
 
     maxind = j
@@ -15,7 +15,7 @@ function pstrf_pivot!(uplo::Val, A::AbstractMatrix{T}, D::AbstractVector, P::Abs
         if R isa NoRegularization && iszero(S[i])
             sAii = abs(D[i])
         else
-            sAii = real(S[i]) * D[i]
+            sAii = real(S[i]) * real(D[i])
         end
 
         if sAii > maxval
